@@ -1,6 +1,6 @@
 import Foundation
 
-struct Bridge {
+struct Bridge: Equatable {
     let host: PrinterHost
     let uuid: UUID
 
@@ -18,13 +18,50 @@ struct Bridge {
         }
     }
 
-    static func select(_ args: [String]) throws -> Bridge {
+    static func select(_ args: [String], previous: Bridge? = nil) throws -> Bridge {
         let options = try Options(args, values: Options.printer.union(["--uuid"]))
         let printer = try PrinterLookup().select(host: options.host, queue: options.queue)
         let uuid = try options["--uuid"].map { value in
             guard let id = UUID(uuidString: value) else { throw Problem("Expected a valid --uuid.") }
             return id
         }
-        return Bridge(host: printer.host, uuid: uuid ?? printer.uuid ?? UUID())
+        let saved = previous?.host == printer.host ? previous?.uuid : nil
+        return Bridge(host: printer.host, uuid: uuid ?? printer.uuid ?? saved ?? UUID())
+    }
+}
+
+extension Bridge {
+    static func command(_ args: [String]) throws {
+        let agent = Agent()
+        guard geteuid() != 0 else { throw Problem("Run g3010 bridge as the signed-in user, without sudo.") }
+        switch args {
+        case ["start"]:
+            try agent.start()
+            print("AirScan is ready.")
+        case ["stop"]:
+            try agent.stop()
+            print("Stopped AirScan until the next login or manual start.")
+        case ["uninstall"]:
+            try agent.uninstall()
+            print("The AirScan login service is absent.")
+        case ["status"]:
+            guard let saved = try agent.files.configuration() else {
+                print("AirScan login service not installed.")
+                return
+            }
+            print("Printer: \(saved.host) · \(saved.uuid.uuidString.lowercased())")
+            print("Agent: \(try agent.loaded() ? "loaded" : "stopped")")
+            print("AirScan: \(Agent.responds(saved.uuid) ? "ready" : "unavailable")")
+        default:
+            let options = Array(args.dropFirst())
+            switch args.first {
+            case "run": try select(options).run()
+            case "install":
+                let bridge = try select(options, previous: agent.files.configuration())
+                try agent.install(bridge)
+                print("AirScan is ready for \(bridge.host) and will start at login.")
+            default: throw Problem(Command.usage)
+            }
+        }
     }
 }
