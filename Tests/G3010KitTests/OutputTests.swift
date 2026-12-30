@@ -6,7 +6,7 @@ import XCTest
 @testable import G3010Kit
 
 extension ScanFixtures {
-    static func sample(width: Int = 300, height: Int = 150) throws -> Data {
+    static func sample(width: Int = 300, height: Int = 150, highlight: CGRect? = nil) throws -> Data {
         let canvas = try XCTUnwrap(
             CGContext(
                 data: nil, width: width, height: height, bitsPerComponent: 8,
@@ -14,6 +14,12 @@ extension ScanFixtures {
                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
         canvas.setFillColor(red: 0.9, green: 0.1, blue: 0.4, alpha: 1)
         canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        if var highlight {
+            // The scanner uses a top-left origin and Core Graphics draws bottom-up.
+            highlight.origin.y = CGFloat(height) - highlight.maxY
+            canvas.setFillColor(red: 0, green: 1, blue: 0, alpha: 1)
+            canvas.fill(highlight)
+        }
         let output = NSMutableData()
         let target = try XCTUnwrap(
             CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil))
@@ -24,6 +30,43 @@ extension ScanFixtures {
 }
 
 final class OutputTests: XCTestCase {
+    func testOversizedFrameIsCroppedAtTheSelectedResolution() throws {
+        let region = ScanRegion(x: 40, y: 20, width: 80, height: 40)
+        for dpi in ScanSettings.resolutions {
+            let settings = try ScanSettings(dpi: dpi, format: .png, region: region)
+            let rect = CGRect(
+                x: 40 * dpi / 300, y: 20 * dpi / 300,
+                width: 80 * dpi / 300, height: 40 * dpi / 300)
+            let full = try ScanFixtures.sample(height: 200, highlight: rect)
+            let bytes = try ScanImage.convert(full, settings: settings)
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(bytes as CFData, nil))
+            let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            XCTAssertEqual(image.width, Int(rect.width))
+            XCTAssertEqual(image.height, Int(rect.height))
+            let canvas = try XCTUnwrap(
+                CGContext(
+                    data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                    bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            canvas.draw(image, in: CGRect(origin: .zero, size: rect.size))
+            let pixels = try XCTUnwrap(canvas.data).assumingMemoryBound(to: UInt8.self)
+            XCTAssertTrue((0..<(image.width * image.height)).allSatisfy { pixels[4 * $0 + 1] > 240 })
+        }
+    }
+
+    func testCropRejectsAmbiguousMarginsAndDisablesFullFrameJPEGPassThrough() throws {
+        let settings = try ScanSettings(region: ScanRegion(x: 50, y: 10, width: 100, height: 80))
+        XCTAssertThrowsError(try ScanImage.convert(ScanFixtures.sample(width: 120), settings: settings))
+        let jpeg = try ScanImage.convert(ScanFixtures.sample(), settings: ScanSettings())
+        let crop = try ScanImage.convert(jpeg, settings: settings)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(crop as CFData, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        XCTAssertEqual(image.width, 100)
+        XCTAssertEqual(image.height, 80)
+        // The device may already have honored the selection. Never crop twice.
+        XCTAssertEqual(try ScanImage.convert(crop, settings: settings), crop)
+    }
+
     func testRasterColorModesAndSize() throws {
         let sample = try ScanFixtures.sample()
         for (format, type) in [(ScanFormat.jpeg, UTType.jpeg), (.png, .png), (.tiff, .tiff)] {

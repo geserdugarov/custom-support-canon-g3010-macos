@@ -34,7 +34,7 @@ The CLI and Image Capture bridge share the same Swift WS-Scan client. It sends S
 
 The nominal platen is 216 × 297 mm. AirScan uses 2551 × 3508 units of 1/300 inch so the A4 preset fits. The bridge converts selection edges to the [WS-Scan coordinate system](https://learn.microsoft.com/en-us/windows-hardware/drivers/image/scanregion), measured in thousandths of an inch. It clips the nominal edge to the device's reported bed. Firmware may leave a narrow unscanned strip at the edge. The input media includes the offset of a crop. Output dpi and selection coordinates remain independent.
 
-Image I/O decodes one supported raster. The client prefers a lossless printer format for PNG, TIFF and PDF when advertised. A scanner offering only JPEG cannot gain additional detail from conversion. Core Graphics creates one-page PDFs sized according to the output resolution. A CLI scan is committed to disk using an exclusive rename in the destination directory.
+Image I/O decodes one supported raster. If the scanner returns the whole input media, the converter crops the image at the requested resolution before encoding it. It rejects oversized images with ambiguous offsets. The client prefers a lossless printer format for PNG, TIFF and PDF when advertised. A scanner offering only JPEG cannot gain additional detail from conversion. Core Graphics creates one-page PDFs sized according to the output resolution. A CLI scan is committed to disk using an exclusive rename in the destination directory.
 
 See Microsoft's [WS-Scan operations](https://learn.microsoft.com/en-us/windows-hardware/drivers/image/wsd-scan-service-operation-elements) and [MTOM image responses](https://learn.microsoft.com/en-us/windows-hardware/drivers/image/retrieveimageresponse).
 

@@ -21,13 +21,15 @@ enum ScanImage {
             CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
         else { throw invalid }
 
-        let gray = settings.color == .gray && image.colorSpace?.model != .monochrome
-        let page = try gray ? grayscale(image) : image
+        let selected = try selection(in: image, settings: settings)
+        let gray = settings.color == .gray && selected.colorSpace?.model != .monochrome
+        let page = try gray ? grayscale(selected) : selected
         let dpi = settings.dpi
         if settings.format == .pdf { return try pdf(page, dpi: dpi) }
         // Avoid a second lossy pass when a complete JPEG already carries
         // the requested pixel density.
         if settings.format == .jpeg, sourceType == UTType.jpeg.identifier, !gray,
+            page.width == width, page.height == height,
             properties[kCGImagePropertyDPIWidth] as? Int == dpi,
             properties[kCGImagePropertyDPIHeight] as? Int == dpi
         {
@@ -50,6 +52,29 @@ enum ScanImage {
         CGImageDestinationAddImage(destination, page, options as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { throw Problem("Image encoding failed.") }
         return output as Data
+    }
+
+    /// Some devices return the whole input media, including the margins
+    /// before the requested region. Never pass that whole frame to the client.
+    private static func selection(in image: CGImage, settings: ScanSettings) throws -> CGImage {
+        let invalid = Problem("The returned image does not match the requested scan region.")
+        func pixels(_ units: Int) -> Int { (units * settings.dpi + 150) / 300 }
+        func bounds(_ extent: Int, offset: Int, length: Int) throws -> Range<Int> {
+            let size = max(1, pixels(length))
+            // WS-Scan rounds the edges to thousandths of an inch. Accept
+            // one pixel of rounding or a shorter image at the platen edge.
+            if extent <= size + 1 { return 0..<min(size, extent) }
+            let origin = pixels(offset)
+            guard origin < extent, extent >= origin + size - 1 else { throw invalid }
+            return origin..<min(origin + size, extent)
+        }
+        let r = settings.region
+        let x = try bounds(image.width, offset: r.x, length: r.width)
+        let y = try bounds(image.height, offset: r.y, length: r.height)
+        if x.count == image.width, y.count == image.height { return image }
+        let rectangle = CGRect(x: x.lowerBound, y: y.lowerBound, width: x.count, height: y.count)
+        guard let result = image.cropping(to: rectangle) else { throw invalid }
+        return result
     }
 
     private static func grayscale(_ image: CGImage) throws -> CGImage {
