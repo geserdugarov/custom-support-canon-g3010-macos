@@ -1,4 +1,4 @@
-.PHONY: build test check image-capture-test preview native package
+.PHONY: build test lint check thread-test image-capture-test preview native package
 
 build:
 	/usr/bin/swift build -c release -Xswiftc -warnings-as-errors
@@ -6,7 +6,12 @@ build:
 test:
 	/usr/bin/swift test -Xswiftc -warnings-as-errors
 
-check: test
+thread-test:
+	/usr/bin/swift test --sanitize=thread --scratch-path .build/thread-check -Xswiftc -warnings-as-errors
+
+check: test lint
+
+lint:
 	/usr/bin/xcrun swift-format lint --strict -r Sources Tests tools/Icon.swift
 	/usr/bin/plutil -lint tools/*.plist
 	/bin/zsh -fn tools/build.zsh
