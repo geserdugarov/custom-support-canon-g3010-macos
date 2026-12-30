@@ -8,6 +8,9 @@ public enum Command {
           g3010 discover    Resolve the printer's Bonjour service
           g3010 install [--host HOST] [--queue NAME] [--dry-run] [--default] [--test]
           g3010 uninstall [--queue NAME] [--dry-run | --yes]
+          g3010 scan [--host HOST | --ip ADDRESS] [--queue NAME] [--list]
+                     [--resolution 150|300|600] [--mode color|gray] [--paper a4|letter|full]
+                     [--format jpeg|png|tiff|pdf] [--output FILE]
           g3010 --version   Print the version
         """
 
@@ -25,6 +28,7 @@ public enum Command {
                 return
             }
             switch arguments.first {
+            case "scan": try ScanCommand(args).run()
             case "install":
                 let options = try Options(
                     args, values: Options.printer,
