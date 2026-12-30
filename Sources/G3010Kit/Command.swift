@@ -1,12 +1,18 @@
 import Foundation
 
 public enum Command {
+    public static let driverURL = CUPS.driverURL
     public static let version = "1.0.0"
+    public static func findPrinter() throws -> (host: String, id: UUID?) {
+        let printer = try Bonjour.discover()
+        return (printer.host.description, printer.uuid)
+    }
+
     static let usage = """
         g3010 \(version) · Canon G3010 network tools for macOS
 
           g3010 discover    Resolve the printer's Bonjour service
-          g3010 install [--host HOST] [--queue NAME] [--dry-run] [--default] [--test]
+          g3010 install [--host HOST [--uuid UUID]] [--queue NAME] [--dry-run] [--default] [--test]
           g3010 uninstall [--queue NAME] [--dry-run | --yes]
           g3010 scan [--host HOST | --ip ADDRESS] [--queue NAME] [--list]
                      [--resolution 150|300|600] [--mode color|gray] [--paper a4|letter|full]
@@ -37,13 +43,19 @@ public enum Command {
             case "scan": try ScanCommand(args).run()
             case "install":
                 let options = try Options(
-                    args, values: Options.printer,
+                    args, values: Options.printer.union(["--uuid"]),
                     flags: ["--dry-run", "--default", "--no-default", "--test"])
                 guard !(options.has("--default") && options.has("--no-default")) else {
                     throw Problem("Choose one default printer setting.")
                 }
                 let queue = try options.queue
-                let printer = try options.host.map { Printer(host: $0) } ?? Bonjour.discover()
+                let printer: Printer
+                if let host = try options.host {
+                    printer = try Printer(host: host, uuid: options.uuid)
+                } else {
+                    guard options["--uuid"] == nil else { throw Problem("Pass --host with --uuid.") }
+                    printer = try Bonjour.discover()
+                }
                 try Printing().install(
                     printer, queue: queue, setDefault: options.has("--default"),
                     test: options.has("--test"), dryRun: options.has("--dry-run"))

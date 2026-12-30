@@ -1,4 +1,4 @@
-.PHONY: build test check image-capture-test native package
+.PHONY: build test check image-capture-test preview native package
 
 build:
 	/usr/bin/swift build -c release -Xswiftc -warnings-as-errors
@@ -13,6 +13,10 @@ check: test
 
 image-capture-test:
 	/usr/bin/swift test -Xswiftc -warnings-as-errors -Xswiftc -DIMAGE_CAPTURE_TEST --filter ImageCaptureTests
+
+preview:
+	/usr/bin/swift build -Xswiftc -warnings-as-errors -Xswiftc -DAPP_PREVIEW
+	.build/debug/G3010App
 
 native:
 	./tools/build.zsh

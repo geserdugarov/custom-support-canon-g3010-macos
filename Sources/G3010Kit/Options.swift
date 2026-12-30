@@ -38,6 +38,14 @@ struct Options {
         }
     }
 
+    var uuid: UUID? {
+        get throws {
+            guard let value = values["--uuid"] else { return nil }
+            guard let id = UUID(uuidString: value) else { throw Problem("Expected a valid --uuid.") }
+            return id
+        }
+    }
+
     var queue: QueueName {
         get throws { try QueueName(values["--queue"] ?? "Canon_G3010") }
     }
