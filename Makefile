@@ -7,7 +7,8 @@ test:
 	/usr/bin/swift test -Xswiftc -warnings-as-errors
 
 check: test
-	/usr/bin/xcrun swift-format lint --strict -r Sources Tests
+	/usr/bin/xcrun swift-format lint --strict -r Sources Tests tools/Icon.swift
+	/usr/bin/plutil -lint tools/*.plist
 	/bin/zsh -fn tools/build.zsh
 	/bin/zsh -fn tools/package.zsh
 

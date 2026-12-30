@@ -17,11 +17,41 @@ for arch in arm64 x86_64; do
         -emit-library -static -o "$slice/libG3010Kit.a" Sources/G3010Kit/**/*.swift
     /usr/bin/xcrun swiftc "${flags[@]}" -I "$slice" -L "$slice" -lG3010Kit \
         -o "$slice/g3010" Sources/g3010/main.swift
+    /usr/bin/xcrun swiftc "${flags[@]}" -I "$slice" -L "$slice" -lG3010Kit \
+        -parse-as-library -module-name G3010App -Xlinker -dead_strip -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
+        -o "$slice/G3010App" Sources/G3010App/*.swift
 done
-/usr/bin/lipo -create "$work/arm64/g3010" "$work/x86_64/g3010" -output "$work/g3010"
-/usr/bin/lipo -verify_arch arm64 "$work/g3010"
-/usr/bin/lipo -verify_arch x86_64 "$work/g3010"
-/usr/bin/codesign --force --sign - --identifier local.g3010.cli --timestamp=none "$work/g3010"
-/usr/bin/codesign --verify --strict --all-architectures "$work/g3010"
-"$work/g3010" --version
-/usr/bin/install -m 755 "$work/g3010" dist/g3010
+app="$work/G3010.app"
+contents="$app/Contents"
+/bin/mkdir -p "$contents/MacOS" "$contents/Resources" "$work/G3010.iconset"
+for program in g3010 G3010App; do
+    binary="$contents/MacOS/$program"
+    /usr/bin/lipo -create "$work/arm64/$program" "$work/x86_64/$program" -output "$binary"
+    for arch in arm64 x86_64; do
+        /usr/bin/lipo -verify_arch "$arch" "$binary"
+    done
+done
+# On Big Sur the Swift concurrency runtime used by SwiftUI is supplied by
+# the developer toolchain. Prefer the system copy on newer operating systems.
+compiler=$(/usr/bin/xcrun --find swiftc)
+/bin/mkdir "$contents/Frameworks"
+/usr/bin/xcrun swift-stdlib-tool --copy --platform macosx --sign - \
+    --source-libraries "${compiler:h:h}/lib/swift-5.5/macosx" \
+    --scan-executable "$contents/MacOS/G3010App" --destination "$contents/Frameworks"
+helper="$contents/MacOS/g3010"
+/usr/bin/codesign --force --sign - --identifier local.g3010.cli --timestamp=none "$helper"
+version=$("$helper" --version)
+version="${version#g3010 }"
+[[ "$version" == <->.<->.<-> ]] || exit 1
+/bin/cp tools/Info.plist "$contents/Info.plist"
+/usr/bin/plutil -insert CFBundleShortVersionString -string "$version" "$contents/Info.plist"
+/usr/bin/plutil -insert CFBundleVersion -string "$version" "$contents/Info.plist"
+/usr/bin/xcrun swiftc -parse-as-library tools/Icon.swift Sources/G3010App/PrinterArt.swift -o "$work/icon"
+"$work/icon" "$work/G3010.iconset"
+/usr/bin/iconutil -c icns "$work/G3010.iconset" -o "$contents/Resources/G3010.icns"
+/usr/bin/codesign --force --sign - --timestamp=none "$app"
+/usr/bin/codesign --verify --deep --strict --all-architectures "$app"
+/usr/bin/install -m 755 "$helper" dist/g3010
+/usr/bin/ditto "$app" dist/G3010.app
+/usr/bin/diff -qr "$app" dist/G3010.app
+print "Built dist/G3010.app and dist/g3010 ($version)"

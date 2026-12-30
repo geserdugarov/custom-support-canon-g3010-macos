@@ -11,9 +11,11 @@ version="${version#g3010 }"
 [[ "$version" == <->.<->.<-> ]] || exit 1
 name="G3010-$version"
 root="$work/payload"
-/bin/mkdir -p "$root/usr/local/bin"
+/bin/mkdir -p "$root/usr/local/bin" "$root/Applications"
+/usr/bin/ditto dist/G3010.app "$root/Applications/G3010.app"
+/usr/bin/cmp dist/g3010 "$root/Applications/G3010.app/Contents/MacOS/g3010"
 /usr/bin/install -m 755 dist/g3010 "$root/usr/local/bin/g3010"
-/usr/bin/pkgbuild --root "$root" --install-location / --ownership recommended \
+/usr/bin/pkgbuild --root "$root" --component-plist tools/components.plist --install-location / --ownership recommended \
     --identifier local.g3010.tools --version "$version" "$work/$name.pkg"
 /usr/sbin/pkgutil --expand-full "$work/$name.pkg" "$work/expanded"
 [[ ! -e "$work/expanded/Scripts" ]]
@@ -25,7 +27,11 @@ if [[ -n "$(/usr/bin/find "$work/expanded/Payload" -name '._*' -print)" ]]; then
 fi
 /usr/bin/diff -qr "$root" "$work/expanded/Payload"
 /usr/bin/codesign --verify --strict --all-architectures "$work/expanded/Payload/usr/local/bin/g3010"
-artifacts=("$name.pkg")
+/usr/bin/codesign --verify --deep --strict --all-architectures "$work/expanded/Payload/Applications/G3010.app"
+/usr/bin/ditto -c -k --keepParent --norsrc dist/G3010.app "$work/$name-app.zip"
+/usr/bin/ditto -x -k "$work/$name-app.zip" "$work/zip"
+/usr/bin/codesign --verify --deep --strict --all-architectures "$work/zip/G3010.app"
+artifacts=("$name.pkg" "$name-app.zip")
 if [[ -d .git || -f .git ]] && /usr/bin/git diff --quiet HEAD -- && \
     [[ -z "$(/usr/bin/git ls-files --others --exclude-standard)" ]]; then
     /usr/bin/git archive --format=zip --prefix="$name/" --output="$work/$name-source.zip" HEAD
