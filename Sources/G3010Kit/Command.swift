@@ -13,6 +13,8 @@ public enum Command {
                      [--format jpeg|png|tiff|pdf] [--output FILE]
           g3010 bridge run|install [--host HOST | --ip ADDRESS] [--queue NAME] [--uuid UUID]
           g3010 bridge start|stop|status|uninstall
+          g3010 bridge doctor [--repair]
+          g3010 doctor [--host HOST | --offline] [--queue NAME]
           g3010 --version   Print the version
         """
 
@@ -30,6 +32,7 @@ public enum Command {
                 return
             }
             switch arguments.first {
+            case "doctor": try Diagnostics.run(args)
             case "bridge": try Bridge.command(args)
             case "scan": try ScanCommand(args).run()
             case "install":

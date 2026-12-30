@@ -125,7 +125,8 @@ final class ServiceTests: XCTestCase {
     func testBoundPendingJobsExpireAndStop() throws {
         final class Clock: @unchecked Sendable { var value: TimeInterval = 0 }
         let time = Clock()
-        let service = ScanService(uuid: UUID(), now: { time.value }) { _, _ in throw Problem("unavailable") }
+        let service = ScanService(
+            uuid: UUID(), now: { time.value }, scan: { _, _ in throw Problem("unavailable") })
         for _ in 1...16 { XCTAssertEqual(service.handle(ScanFixtures.post).status, 201) }
         XCTAssertEqual(service.handle(ScanFixtures.post).status, 503)
         time.value = 301

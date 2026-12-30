@@ -2,6 +2,7 @@ import Foundation
 
 struct ScanCommand {
     let host: PrinterHost?
+    let preferSaved: Bool
     let queue: QueueName
     let probeOnly: Bool
     let settings: ScanSettings
@@ -11,6 +12,7 @@ struct ScanCommand {
         let scanOptions: Set<String> = ["--resolution", "--mode", "--paper", "--format", "--output"]
         let options = try Options(args, values: Options.printer.union(scanOptions), flags: ["--list"])
         host = try options.host
+        preferSaved = host == nil && options["--queue"] == nil
         queue = try options.queue
         probeOnly = options.has("--list")
         guard !probeOnly || scanOptions.allSatisfy({ options[$0] == nil }) else {
@@ -42,19 +44,12 @@ struct ScanCommand {
     }
 
     func run() throws {
-        let printer = try PrinterLookup().select(host: host, queue: queue)
+        let selected = preferSaved ? try AgentFiles().configuration()?.host : host
+        let printer = try PrinterLookup().select(host: selected, queue: queue)
+        if probeOnly { return try Diagnostics.scanner(printer.host) }
         let scanner = try WSScanner(host: printer.host)
-        if probeOnly {
-            let profile = try scanner.probe()
-            let resolutions = profile.resolutions.map(String.init).joined(separator: ", ")
-            print(
-                "WS-Scan flatbed at \(printer.host) · \(resolutions) dpi · \(profile.colors.map(\.rawValue).joined(separator: ", "))"
-            )
-            return
-        }
-
         let cancel = Cancellation()
-        try withInterrupts({ cancel.cancel() }) {
+        try withInterrupts(cancel) {
             try output.write {
                 print("Scanning at \(settings.dpi) dpi from \(printer.host)…")
                 let bytes = try scanner.scan(settings, cancel: cancel)
@@ -75,18 +70,18 @@ extension WSScanner {
 }
 
 /// Keep network and filesystem cleanup out of POSIX signal handlers.
-func withInterrupts(_ handler: @escaping @Sendable () -> Void, run: () throws -> Void) rethrows {
+func withInterrupts(_ token: Cancellation, run: () throws -> Void) rethrows {
     let signals = [SIGINT, SIGTERM]
     let sources = signals.map { number in
         signal(number, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
-        source.setEventHandler(handler: handler)
+        source.setEventHandler { token.cancel() }
         source.resume()
         return source
     }
     defer {
-        sources.forEach { $0.cancel() }
-        signals.forEach { signal($0, SIG_DFL) }
+        for source in sources { source.cancel() }
+        for number in signals { signal(number, SIG_DFL) }
     }
     try run()
 }

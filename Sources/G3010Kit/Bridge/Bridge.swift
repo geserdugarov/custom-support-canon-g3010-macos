@@ -13,7 +13,7 @@ struct Bridge: Equatable {
         let publication = try Publication(uuid: uuid, port: listener.port)
         print("AirScan ready on 127.0.0.1:\(listener.port) for \(host). Press Control-C to stop.")
         let stop = Cancellation()
-        try withInterrupts({ stop.cancel() }) {
+        try withInterrupts(stop) {
             try listener.run(until: stop, check: publication.check, shutdown: service.stop)
         }
     }
@@ -44,6 +44,8 @@ extension Bridge {
         case ["uninstall"]:
             try agent.uninstall()
             print("The AirScan login service is absent.")
+        case ["doctor"], ["doctor", "--repair"]:
+            try Diagnostics.bridge(agent: agent, repair: args.contains("--repair"))
         case ["status"]:
             guard let saved = try agent.files.configuration() else {
                 print("AirScan login service not installed.")
