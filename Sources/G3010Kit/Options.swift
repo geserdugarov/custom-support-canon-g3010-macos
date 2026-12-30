@@ -47,6 +47,6 @@ struct Options {
     }
 
     var queue: QueueName {
-        get throws { try QueueName(values["--queue"] ?? "Canon_G3010") }
+        get throws { try QueueName(values["--queue"] ?? QueueName.defaultName) }
     }
 }

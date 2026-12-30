@@ -18,7 +18,7 @@ final class Controller: ObservableObject {
     @Published private(set) var busy: String?
     @Published private(set) var scanning = false
     @Published var host = ""
-    @Published var queue = "Canon_G3010"
+    @Published var queue = Command.defaultQueue
 
     @Published var dpi = 300
     @Published var mode = "color"
@@ -30,9 +30,15 @@ final class Controller: ObservableObject {
     private var found: (host: String, id: UUID?)?
     private var process: Process?
 
+    // An explicit queue bypasses the saved scanner host. Omit the default
+    // so Check Both and Scan agree when a login service is installed.
+    var queueOptions: [String] {
+        queue == Command.defaultQueue ? [] : ["--queue", queue]
+    }
+
     var destination: [String] {
         let address = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        return address.isEmpty ? [] : ["--host", address]
+        return queueOptions + (address.isEmpty ? [] : ["--host", address])
     }
 
     var identity: [String] {

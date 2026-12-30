@@ -2,6 +2,7 @@ import Foundation
 
 public enum Command {
     public static let driverURL = CUPS.driverURL
+    public static let defaultQueue = QueueName.defaultName
     public static let version = "1.0.0"
     public static func findPrinter() throws -> (host: String, id: UUID?) {
         let printer = try Bonjour.discover()

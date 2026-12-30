@@ -8,7 +8,12 @@
             let app = NSApplication.shared
             app.setActivationPolicy(.prohibited)
             let check = Controller()
-            check.run(["doctor", "--offline"], progress: "Checking…", success: "Done")
+            precondition(check.destination.isEmpty && check.identity.isEmpty)
+            check.queue = "Office"
+            precondition(check.destination == ["--queue", "Office"] && check.identity == check.destination)
+            check.host = " printer.local "
+            precondition(check.destination == ["--queue", "Office", "--host", "printer.local"])
+            check.run(["doctor", "--offline"] + check.queueOptions, progress: "Checking…", success: "Done")
             let deadline = Date().addingTimeInterval(10)
             while check.busy != nil, Date() < deadline {
                 RunLoop.current.run(until: Date().addingTimeInterval(0.1))

@@ -50,7 +50,7 @@ struct PrintPane: View {
     @EnvironmentObject var controller: Controller
 
     private func install(preview: Bool) {
-        var args = ["install", "--queue", controller.queue] + controller.identity
+        var args = ["install"] + controller.identity
         if controller.makeDefault { args.append("--default") }
         if controller.testPage { args.append("--test") }
         if preview { args.append("--dry-run") }
@@ -62,7 +62,7 @@ struct PrintPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             FormRow("Queue") {
-                TextField("Canon_G3010", text: $controller.queue)
+                TextField(Command.defaultQueue, text: $controller.queue)
                     .textFieldStyle(RoundedBorderTextFieldStyle()).accessibilityLabel("Print queue")
             }
             Text("A4 plain paper  ·  Color  ·  One-sided  ·  Sharing off").foregroundColor(.secondary)
@@ -134,7 +134,7 @@ struct DiagnosticPane: View {
             Text("Check the driver, print queue and login service offline.").foregroundColor(.secondary)
             Button("Check Mac") {
                 controller.run(
-                    ["doctor", "--offline", "--queue", controller.queue],
+                    ["doctor", "--offline"] + controller.queueOptions,
                     progress: "Checking local settings…", success: "Local report ready", showDetails: true)
             }
             Divider().padding(.vertical, 2)
@@ -142,7 +142,7 @@ struct DiagnosticPane: View {
             Text("Also ask the printer for its scan settings.").foregroundColor(.secondary)
             Button("Check Both") {
                 controller.run(
-                    ["doctor", "--queue", controller.queue] + controller.destination,
+                    ["doctor"] + controller.destination,
                     progress: "Contacting scanner…", success: "Printer report ready", showDetails: true)
             }.buttonStyle(PrimaryAction())
         }

@@ -11,7 +11,7 @@
 | Bridge setup or foreground session | Explicit host, selected CUPS queue, Bonjour |
 | Bridge repair | Validated host and UUID from the installed agent |
 
-Providing `--queue` skips the saved bridge host. Queue lookup recognizes the G3010 DNS-SD URI or an LPD URI with remote queue `auto`. A missing queue or unavailable scheduler allows independent Bonjour scan discovery. A discovered UUID that conflicts with the selected DNS-SD queue stops selection.
+Providing `--queue` skips the saved bridge host. The app passes this option to scanning, bridge setup and diagnostics when you enter a custom queue in **Printing**. Queue lookup recognizes the G3010 DNS-SD URI or an LPD URI with remote queue `auto`. A missing queue or unavailable scheduler allows independent Bonjour scan discovery. A discovered UUID that conflicts with the selected DNS-SD queue stops selection.
 
 The app's **Find** retains both the hostname and UUID. For manual configuration you can pass `--host HOST --uuid UUID` when you know the default service's identity. A bridge installed with a host alone gets its own UUID, which persists across repairs. The scanner resolves a `.local` name at the start of each job, then uses one private IPv4 address through retrieval and cancellation. No polling service is needed for DHCP changes. Explicit IPv4 addresses must be in the private or link-local ranges. USB, IPv6, public addresses and routed DNS names outside `.local` are outside this version's scope.
 

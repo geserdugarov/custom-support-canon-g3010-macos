@@ -54,8 +54,9 @@ extension UInt8 {
 }
 
 struct QueueName: Equatable, Sendable, CustomStringConvertible {
+    static let defaultName = "Canon_G3010"
     let description: String
-    init(_ name: String = "Canon_G3010") throws {
+    init(_ name: String = Self.defaultName) throws {
         guard (1...127).contains(name.utf8.count), name.utf8.first?.isAlphaNumeric == true,
             name.utf8.allSatisfy({ $0.isAlphaNumeric || [45, 46, 95].contains($0) })
         else { throw Problem("Use a queue name starting with a letter or digit, e.g. Canon_G3010.") }
