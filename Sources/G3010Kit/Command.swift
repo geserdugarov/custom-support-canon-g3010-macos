@@ -6,6 +6,8 @@ public enum Command {
         g3010 \(version) · Canon G3010 network tools for macOS
 
           g3010 discover    Resolve the printer's Bonjour service
+          g3010 install [--host HOST] [--queue NAME] [--dry-run] [--default] [--test]
+          g3010 uninstall [--queue NAME] [--dry-run | --yes]
           g3010 --version   Print the version
         """
 
@@ -16,7 +18,31 @@ public enum Command {
         case ["discover"]:
             let printer = try Bonjour.discover()
             print("\(Printer.model) at \(printer.host)\n\(printer.printURI)")
-        default: throw Problem(usage)
+        default:
+            let args = Array(arguments.dropFirst())
+            if args == ["--help"] || args == ["-h"] {
+                print(usage)
+                return
+            }
+            switch arguments.first {
+            case "install":
+                let options = try Options(
+                    args, values: Options.printer,
+                    flags: ["--dry-run", "--default", "--no-default", "--test"])
+                guard !(options.has("--default") && options.has("--no-default")) else {
+                    throw Problem("Choose one default printer setting.")
+                }
+                let queue = try options.queue
+                let printer = try options.host.map { Printer(host: $0) } ?? Bonjour.discover()
+                try Printing().install(
+                    printer, queue: queue, setDefault: options.has("--default"),
+                    test: options.has("--test"), dryRun: options.has("--dry-run"))
+            case "uninstall":
+                let options = try Options(args, values: ["--queue"], flags: ["--yes", "--dry-run"])
+                try Printing().uninstall(
+                    queue: options.queue, confirmed: options.has("--yes"), dryRun: options.has("--dry-run"))
+            default: throw Problem(usage)
+            }
         }
     }
 }
