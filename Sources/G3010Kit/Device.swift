@@ -81,6 +81,11 @@ struct Printer: Equatable, Sendable {
         return "lpd://\(host)/auto"
     }
 
+    func matches(_ uri: String) -> Bool {
+        if let uuid { return Self.serviceID(in: uri) == uuid }
+        return Self.lpdHost(in: uri) == host
+    }
+
     static func lpdHost(in uri: String) -> PrinterHost? {
         guard uri.hasPrefix("lpd://"), uri.hasSuffix("/auto") else { return nil }
         return try? PrinterHost(String(uri.dropFirst(6).dropLast(5)))

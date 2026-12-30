@@ -34,6 +34,10 @@ enum CUPS {
             request, IPP_TAG_OPERATION, IPP_TAG_URI, "printer-uri", nil, "ipp://localhost/printers/\(queue)")
         guard let response = cupsDoRequest(http, request, "/") else { throw Problem("CUPS query failed.") }
         defer { ippDelete(response) }
+        return try decode(response)
+    }
+
+    static func decode(_ response: OpaquePointer) throws -> QueueInfo? {
         let status = ippGetStatusCode(response)
         if status == IPP_STATUS_ERROR_NOT_FOUND { return nil }
         guard status.rawValue < 0x0100 else { throw Problem("CUPS query failed (\(status.rawValue)).") }

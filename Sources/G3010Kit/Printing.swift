@@ -42,7 +42,7 @@ struct Printing {
         report("A4, plain paper, normal quality, color, one-sided, sharing off")
         report("Set default: \(setDefault ? "yes" : "no"). Print a test page: \(test ? "yes" : "no").")
         let dependency = "Install Canon's G3000 driver from \(CUPS.driverURL)\nMissing \(CUPS.ppd)"
-        if let previous = try check(queue), previous.deviceURI != printer.printURI {
+        if let previous = try check(queue), !printer.matches(previous.deviceURI) {
             throw Problem(
                 "\(queue) points to a different printer. Uninstall it first or use another --queue.")
         }
@@ -55,7 +55,7 @@ struct Printing {
         guard driver else { throw Problem(dependency) }
         guard testReady else { throw Problem("Missing test page at \(CUPS.testPage).") }
         try execute(configure)
-        guard let actual = try inspect(queue), actual.managed, actual.deviceURI == printer.printURI,
+        guard let actual = try inspect(queue), actual.managed, printer.matches(actual.deviceURI),
             actual.shared == false
         else {
             throw Problem(
