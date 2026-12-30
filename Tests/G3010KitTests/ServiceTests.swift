@@ -1,0 +1,139 @@
+import XCTest
+
+@testable import G3010Kit
+
+extension ScanFixtures {
+    static func ticket(_ fields: String) -> Data {
+        Data(
+            """
+            <scan:ScanSettings xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03"
+                               xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
+            <pwg:Version>2.0</pwg:Version>\(fields)</scan:ScanSettings>
+            """.utf8)
+    }
+
+    static let post = BridgeRequest(
+        method: "POST", path: "/eSCL/ScanJobs",
+        body: ticket(
+            """
+            <pwg:InputSource>Platen</pwg:InputSource>
+            <scan:ColorMode>Grayscale8</scan:ColorMode>
+            <scan:XResolution>150</scan:XResolution><scan:YResolution>150</scan:YResolution>
+            <pwg:DocumentFormat>image/png</pwg:DocumentFormat>
+            <pwg:ScanRegions><pwg:ScanRegion>
+              <pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>
+              <pwg:XOffset>5</pwg:XOffset><pwg:YOffset>7</pwg:YOffset>
+              <pwg:Width>1200</pwg:Width><pwg:Height>1800</pwg:Height>
+            </pwg:ScanRegion></pwg:ScanRegions>
+            """))
+}
+
+final class ServiceTests: XCTestCase {
+    private let status = BridgeRequest(method: "GET", path: "/eSCL/ScannerStatus")
+
+    func testSettingsUseExplicitUnitsAndHandlePixelCrops() throws {
+        let explicit = try ESCL.settings(ScanFixtures.post.body)
+        XCTAssertEqual(
+            explicit,
+            try ScanSettings(
+                dpi: 150, color: .gray, format: .png,
+                region: ScanRegion(x: 5, y: 7, width: 1200, height: 1800)))
+        let pixels = ScanFixtures.ticket(
+            """
+            <scan:XResolution>600</scan:XResolution>
+            <pwg:ScanRegions><pwg:ScanRegion><pwg:Width>1200</pwg:Width><pwg:Height>1800</pwg:Height>
+            </pwg:ScanRegion></pwg:ScanRegions><scan:DocumentFormatExt>application/pdf</scan:DocumentFormatExt>
+            """)
+        XCTAssertEqual(
+            try ESCL.settings(pixels),
+            try ScanSettings(dpi: 600, format: .pdf, region: ScanRegion(width: 600, height: 900)))
+    }
+
+    func testInvalidTicketsNeverScan() throws {
+        let service = ScanService(uuid: UUID()) { _, _ in
+            XCTFail("Unexpected scan")
+            return Data()
+        }
+        for fields in [
+            "<scan:XResolution>300.1</scan:XResolution>",
+            "<scan:YResolution>600</scan:YResolution>",
+            "<scan:ColorMode>RGB24</scan:ColorMode><scan:ColorMode>RGB24</scan:ColorMode>",
+            "<pwg:InputSource>Feeder</pwg:InputSource>",
+            "<pwg:DocumentFormat>application/zip</pwg:DocumentFormat>",
+            "<scan:Duplex>true</scan:Duplex>",
+            "<pwg:ScanRegions><pwg:ScanRegion/><pwg:ScanRegion/></pwg:ScanRegions>",
+            "<pwg:ScanRegion><pwg:Width>1</pwg:Width><pwg:Height>9223372036854775807</pwg:Height></pwg:ScanRegion>",
+            "<pwg:ScanRegion><pwg:Width>2000</pwg:Width><pwg:Height>4000</pwg:Height></pwg:ScanRegion>",
+        ] {
+            let request = BridgeRequest(
+                method: "POST", path: "/eSCL/ScanJobs", body: ScanFixtures.ticket(fields))
+            XCTAssertEqual(service.handle(request).status, 400, fields)
+        }
+        XCTAssertThrowsError(try ESCL.settings(Data("<anything/>".utf8)))
+    }
+
+    func testCapabilitiesAndSingleUseJob() throws {
+        let uuid = UUID()
+        let service = ScanService(uuid: uuid) { settings, _ in
+            XCTAssertEqual(settings.color, .gray)
+            return Data([0, 1, 2])
+        }
+        let reply = service.handle(BridgeRequest(method: "GET", path: "/eSCL/ScannerCapabilities"))
+        let xml = try Element.parse(reply.data)
+        XCTAssertEqual(xml["UUID"]?.text, uuid.uuidString.lowercased())
+        XCTAssertEqual(xml["Platen"]?["PlatenInputCaps"]?["MaxHeight"]?.text, "3508")
+        let job = service.handle(ScanFixtures.post)
+        XCTAssertEqual(job.status, 201)
+        let path = try XCTUnwrap(job.location)
+        let next = BridgeRequest(method: "GET", path: path + "/NextDocument")
+        let image = service.handle(next)
+        XCTAssertEqual(image.contentType, "image/png")
+        XCTAssertEqual(image.data, Data([0, 1, 2]))
+        XCTAssertEqual(service.handle(next).status, 404)
+        let jobs = try Element.parse(service.handle(status).data).required("Jobs")
+        XCTAssertEqual(jobs["JobInfo"]?["JobState"]?.text, "Completed")
+        XCTAssertEqual(jobs["JobInfo"]?["ImagesCompleted"]?.text, "1")
+        XCTAssertEqual(service.handle(BridgeRequest(method: "DELETE", path: path)).status, 200)
+        XCTAssertEqual(service.handle(next).status, 404)
+    }
+
+    func testStatusAndCancelDuringScan() throws {
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        let service = ScanService(uuid: UUID()) { _, cancellation in
+            started.signal()
+            XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+            try cancellation.check()
+            return Data([1])
+        }
+        let path = try XCTUnwrap(service.handle(ScanFixtures.post).location)
+        let next = BridgeRequest(method: "GET", path: path + "/NextDocument")
+        DispatchQueue.global().async {
+            XCTAssertEqual(service.handle(next).status, 404)
+            finished.signal()
+        }
+        XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(service.handle(next).status, 503)
+        XCTAssertEqual(try Element.parse(service.handle(status).data)["State"]?.text, "Processing")
+        XCTAssertEqual(service.handle(BridgeRequest(method: "DELETE", path: path)).status, 200)
+        release.signal()
+        XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(try Element.parse(service.handle(status).data)["State"]?.text, "Idle")
+    }
+
+    func testBoundPendingJobsExpireAndStop() throws {
+        final class Clock: @unchecked Sendable { var value: TimeInterval = 0 }
+        let time = Clock()
+        let service = ScanService(uuid: UUID(), now: { time.value }) { _, _ in throw Problem("unavailable") }
+        for _ in 1...16 { XCTAssertEqual(service.handle(ScanFixtures.post).status, 201) }
+        XCTAssertEqual(service.handle(ScanFixtures.post).status, 503)
+        time.value = 301
+        let path = try XCTUnwrap(service.handle(ScanFixtures.post).location)
+        let next = BridgeRequest(method: "GET", path: path + "/NextDocument")
+        XCTAssertEqual(service.handle(next).status, 409)
+        XCTAssertEqual(service.handle(next).status, 409)
+        service.stop()
+        XCTAssertEqual(service.handle(ScanFixtures.post).status, 503)
+    }
+}

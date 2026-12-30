@@ -48,6 +48,7 @@ struct WSScanner {
             // A separate, short request can still reach the scanner when
             // the user has already interrupted the retrieval connection.
             _ = try? send(.cancel, job.cancellation, cancel: Cancellation())
+            if error is ScannerBusy { throw Problem("Scanner became busy while returning the image.") }
             throw error
         }
     }
