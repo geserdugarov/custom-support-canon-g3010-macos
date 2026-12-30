@@ -1,0 +1,48 @@
+# Verification and contribution guide
+
+## Local checks
+
+Run the following in a fresh checkout. None of these commands installs a driver, changes a queue, adds a login service or intentionally contacts a physical printer.
+
+| Command | Coverage |
+| --- | --- |
+| `make check` | Swift tests with warnings treated as errors, formatting, property lists and shell syntax |
+| `make thread-test` | The same test suite under Thread Sanitizer |
+| `swift test -c release -Xswiftc -warnings-as-errors` | Optimized production code paths |
+| `make preview` | Run the app's offline helper and render four offscreen window previews in `.build` |
+| `make image-capture-test` | Use Apple's ImageCaptureCore with a synthetic local scanner |
+| `make package` | Build universal executables, verify signatures, compare expanded payloads and check SHA-256 sums |
+
+The standard tests use private temporary directories, simulated system actions, native IPP attributes, generated images and real loopback HTTP connections. The two-server integration test sends eSCL through the bridge to a simulated WS-Scan device. It verifies the requested crop and mode, returns a MIME attachment and reopens the resulting image. A separate test holds a transfer open until a cancellation request reaches the simulated printer.
+
+The Image Capture test is opt-in and requires a logged-in graphical macOS session. It publishes a uniquely named local-only scanner on an ephemeral port, opens only that synthetic device, requests a 150 dpi overview and then a 2 × 1 inch crop at 300 dpi. The image is received in memory. The test checks the 600 × 300 pixel result and withdraws the temporary service. It exercises Apple's client and the eSCL server independently of the real Canon firmware.
+
+Builds require Xcode and the macOS SDK. The package build uses Xcode's Swift 5.5 compatibility library for Big Sur. The signed executables are ad hoc builds. To review the payload without installation, run these commands from the repository root.
+
+```sh
+(cd dist && shasum -a 256 -c SHA256SUMS)
+codesign --verify --strict --deep --all-architectures dist/G3010.app
+lipo -archs dist/g3010
+xcrun vtool -show-build dist/g3010
+otool -L dist/g3010
+pkgutil --payload-files dist/G3010-1.0.0.pkg
+```
+
+The last command can list virtual `._` metadata records. The package build expands the payload in a temporary directory, compares its complete contents against the staging directory and checks for installer scripts and stray files. A checksum manifest shipped alongside a package only verifies consistency with that manifest.
+
+## Physical printer
+
+**Unverified with this rewrite.** Use an expendable page with markings near each corner. Check the selected host before requesting any real output. Skip print steps when testing scanning alone.
+
+1. Connect the printer and Mac to the same trusted LAN. Allow local network access on the Mac. Confirm Bonjour, LPD and WSD on the printer.
+2. Run `dist/g3010 discover` and compare its result to the printer's network settings. For a renamed service, pass the printer's `.local` hostname with `--host`.
+3. Run `dist/g3010 scan --list`. Confirm the carriage stays still and the expected resolutions and modes are reported.
+4. Use **Scan to File…** with a fresh destination. Check A4 color JPEG at 150 dpi, US Letter grayscale PDF at 300 dpi, and a full-bed TIFF or PNG at 600 dpi. Check orientation, page edges, color channels and physical size. Confirm an existing output is preserved.
+5. Run `dist/g3010 bridge run`. In Image Capture verify **Shared → Canon G3010 series**, overview, A4 availability and an offset crop. Cancel one scan, wait for the printer to settle, then start another. Stop the foreground bridge with Control-C.
+6. If testing login startup, use **Install & Start**. Check `dist/g3010 bridge doctor`, log out and in, and repeat. For a hostname-based setup, verify the next job still succeeds after a normal DHCP address change. Use `dist/g3010 bridge uninstall` to remove the service.
+7. Install Canon's G3000 driver separately. Use `dist/g3010 install --queue G3010_Check --dry-run`. Ensure the name is unused, then remove `--dry-run` and add `--test` only when ready to print one page. Check output, queue status, default printer and sharing in System Settings. A submitted job alone does not prove paper output.
+8. After the job leaves the queue, run `dist/g3010 uninstall --queue G3010_Check --yes`. Verify unrelated printers, the Canon driver and any previously selected default remain unchanged.
+
+## Contributing
+
+Keep tests reproducible without a LAN printer. Add a synthetic fixture for new printer responses, with no real tokens, network identifiers or images. Keep all executable paths and system changes explicit. Include the tests you ran and note the architecture, macOS version and which steps used hardware. Use one Conventional Commit subject per independently testable change.
