@@ -12,7 +12,8 @@ private final class Lookup<Value> {
         defer { DNSServiceRefDeallocate(ref) }
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         var fd = pollfd(fd: DNSServiceRefSockFD(ref), events: Int16(POLLIN), revents: 0)
-        while result == nil {
+        while true {
+            if let result { return try result.get() }
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { throw Problem("Bonjour timed out. Check the network or use --host.") }
             let ready = poll(&fd, 1, Int32(ceil(remaining * 1000)))
@@ -21,7 +22,6 @@ private final class Lookup<Value> {
             guard ready > 0, fd.revents & Int16(POLLIN) != 0, DNSServiceProcessResult(ref) == 0
             else { throw Problem("Bonjour lookup interrupted.") }
         }
-        return try result!.get()
     }
 }
 
@@ -67,7 +67,7 @@ enum Bonjour {
         if let queue = values["rp"], !queue.isEmpty && queue != "auto" {
             throw Problem("Expected the auto print queue.")
         }
-        let uuid = values["uuid"].flatMap(UUID.init(uuidString:))
+        let uuid = values["uuid"].flatMap(Printer.serviceUUID)
         if values["uuid"] != nil && uuid == nil { throw Problem("Invalid printer UUID.") }
         return Printer(host: host, uuid: uuid)
     }

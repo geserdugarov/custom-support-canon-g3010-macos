@@ -91,9 +91,21 @@ struct Printer: Equatable, Sendable {
         return try? PrinterHost(String(uri.dropFirst(6).dropLast(5)))
     }
 
+    /// A printer TXT record may omit the UUID separators. Canonicalize it
+    /// once so CUPS and the scanner advertise the same identity.
+    static func serviceUUID(_ raw: String) -> UUID? {
+        if let id = UUID(uuidString: raw) { return id }
+        guard raw.utf8.count == 32, raw.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        var text = raw
+        for index in [20, 16, 12, 8] {
+            text.insert("-", at: text.index(text.startIndex, offsetBy: index))
+        }
+        return UUID(uuidString: text)
+    }
+
     static func serviceID(in uri: String) -> UUID? {
         let prefix = serviceURI + "?uuid="
         guard uri.hasPrefix(prefix) else { return nil }
-        return UUID(uuidString: String(uri.dropFirst(prefix.count)))
+        return serviceUUID(String(uri.dropFirst(prefix.count)))
     }
 }

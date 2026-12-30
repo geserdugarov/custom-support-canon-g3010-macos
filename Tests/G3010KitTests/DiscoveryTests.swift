@@ -16,6 +16,16 @@ final class DiscoveryTests: XCTestCase {
         XCTAssertEqual(fallback.printURI, "lpd://pixma.local/auto")
     }
 
+    func testCompactBonjourUUIDRoundTripsThroughCUPS() throws {
+        let raw = "00112233445566778899AABBCCDDEEFF"
+        let value = "uuid=" + raw
+        let txt = Data([UInt8(value.utf8.count)]) + Data(value.utf8)
+        let printer = try Bonjour.device(target: "printer.local", port: 515, txt: txt)
+        XCTAssertEqual(printer.uuid?.uuidString, "00112233-4455-6677-8899-AABBCCDDEEFF")
+        XCTAssertTrue(printer.matches(Printer.serviceURI + "?uuid=" + raw))
+        XCTAssertNil(Printer.serviceUUID(String(repeating: "-", count: 32)))
+    }
+
     func testRejectUnexpectedService() throws {
         for record in [Data([5, 6]), Data("\u{6}UUID=x".utf8), Data("\u{5}rp=no".utf8)] {
             XCTAssertThrowsError(try Bonjour.device(target: "pixma.local.", port: 515, txt: record))
