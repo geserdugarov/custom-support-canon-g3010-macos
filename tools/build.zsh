@@ -34,10 +34,14 @@ done
 # On Big Sur the Swift concurrency runtime used by SwiftUI is supplied by
 # the developer toolchain. Prefer the system copy on newer operating systems.
 compiler=$(/usr/bin/xcrun --find swiftc)
-/bin/mkdir "$contents/Frameworks"
+/bin/mkdir "$contents/Frameworks" "$work/runtime"
 /usr/bin/xcrun swift-stdlib-tool --copy --platform macosx --sign - \
     --source-libraries "${compiler:h:h}/lib/swift-5.5/macosx" \
-    --scan-executable "$contents/MacOS/G3010App" --destination "$contents/Frameworks"
+    --scan-executable "$contents/MacOS/G3010App" --destination "$work/runtime"
+# swift-stdlib-tool may also keep an unsigned backup. Ship only the library.
+/usr/bin/install -m 755 "$work/runtime/libswift_Concurrency.dylib" "$contents/Frameworks/"
+/usr/bin/lipo -verify_arch arm64 "$contents/Frameworks/libswift_Concurrency.dylib"
+/usr/bin/lipo -verify_arch x86_64 "$contents/Frameworks/libswift_Concurrency.dylib"
 helper="$contents/MacOS/g3010"
 /usr/bin/codesign --force --sign - --identifier local.g3010.cli --timestamp=none "$helper"
 version=$("$helper" --version)
@@ -52,6 +56,11 @@ version="${version#g3010 }"
 /usr/bin/codesign --force --sign - --timestamp=none "$app"
 /usr/bin/codesign --verify --deep --strict --all-architectures "$app"
 /usr/bin/install -m 755 "$helper" dist/g3010
+# Build a fresh bundle. Merging into a previous app can preserve stale code.
+if [[ -e dist/G3010.app || -L dist/G3010.app ]]; then
+    [[ ! -L dist/G3010.app && "$(/usr/bin/plutil -extract CFBundleIdentifier raw dist/G3010.app/Contents/Info.plist)" == local.g3010.desktop ]] || exit 1
+    /bin/mv dist/G3010.app "$work/previous.app"
+fi
 /usr/bin/ditto "$app" dist/G3010.app
 /usr/bin/diff -qr "$app" dist/G3010.app
 print "Built dist/G3010.app and dist/g3010 ($version)"

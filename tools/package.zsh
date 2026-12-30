@@ -31,6 +31,18 @@ fi
 /usr/bin/ditto -c -k --keepParent --norsrc dist/G3010.app "$work/$name-app.zip"
 /usr/bin/ditto -x -k "$work/$name-app.zip" "$work/zip"
 /usr/bin/codesign --verify --deep --strict --all-architectures "$work/zip/G3010.app"
+(
+    cd "$work/zip/G3010.app"
+    /usr/bin/find . -type f | LC_ALL=C /usr/bin/sort > "$work/manifest"
+    /usr/bin/diff -u - "$work/manifest" <<'MANIFEST'
+./Contents/Frameworks/libswift_Concurrency.dylib
+./Contents/Info.plist
+./Contents/MacOS/G3010App
+./Contents/MacOS/g3010
+./Contents/Resources/G3010.icns
+./Contents/_CodeSignature/CodeResources
+MANIFEST
+)
 artifacts=("$name.pkg" "$name-app.zip")
 if [[ -d .git || -f .git ]] && /usr/bin/git diff --quiet HEAD -- && \
     [[ -z "$(/usr/bin/git ls-files --others --exclude-standard)" ]]; then
