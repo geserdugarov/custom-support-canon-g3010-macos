@@ -1,0 +1,90 @@
+import Foundation
+
+enum ScanColor: String, CaseIterable, Sendable {
+    case color, gray
+    var protocolName: String { self == .gray ? "Grayscale8" : "RGB24" }
+}
+
+enum ScanFormat: String, CaseIterable, Sendable {
+    case jpeg, png, tiff, pdf
+
+    init?(extension name: String) {
+        switch name.lowercased() {
+        case "jpg": self = .jpeg
+        case "tif": self = .tiff
+        default: self.init(rawValue: name.lowercased())
+        }
+    }
+
+    var mime: String { self == .pdf ? "application/pdf" : "image/" + rawValue }
+    var suffix: String { self == .jpeg ? "jpg" : rawValue }
+}
+
+enum Paper: String, CaseIterable, Sendable {
+    case a4, letter, full
+
+    var region: ScanRegion {
+        switch self {
+        case .a4: ScanRegion(width: 2480, height: 3508)
+        case .letter: ScanRegion(width: 2550, height: 3300)
+        case .full: ScanRegion(width: 2551, height: 3508)
+        }
+    }
+}
+
+/// eSCL coordinates are 1/300 inch, independent of the chosen output resolution.
+struct ScanRegion: Equatable, Sendable {
+    var x = 0
+    var y = 0
+    let width: Int
+    let height: Int
+
+    func validate() throws {
+        let bed = Paper.full.region
+        guard (1...bed.width).contains(width), (1...bed.height).contains(height),
+            (0...(bed.width - width)).contains(x), (0...(bed.height - height)).contains(y)
+        else { throw Problem("The requested scan region is outside the flatbed.") }
+    }
+
+    /// WS-Scan uses thousandths of an inch. Round the edges once and clip
+    /// nominal A4/Letter sizes to the device's actual imageable area.
+    func wsd(on bed: Platen) throws -> ScanRegion {
+        try validate()
+        func mils(_ n: Int) -> Int { (n * 10 + 1) / 3 }
+        let left = mils(x)
+        let top = mils(y)
+        let w = min(mils(x + width), bed.width) - left
+        let h = min(mils(y + height), bed.height) - top
+        guard w >= bed.minWidth, h >= bed.minHeight else {
+            throw Problem("The selected area is too small or outside the scanner's usable bed.")
+        }
+        return ScanRegion(x: left, y: top, width: w, height: h)
+    }
+}
+
+struct Platen: Equatable, Sendable {
+    let width: Int
+    let height: Int
+    var minWidth = 1
+    var minHeight = 1
+}
+
+struct ScanSettings: Equatable, Sendable {
+    static let resolutions = [150, 300, 600]
+    let dpi: Int
+    let color: ScanColor
+    let format: ScanFormat
+    let region: ScanRegion
+
+    init(
+        dpi: Int = 300, color: ScanColor = .color, format: ScanFormat = .jpeg,
+        region: ScanRegion = Paper.a4.region
+    ) throws {
+        guard Self.resolutions.contains(dpi) else { throw Problem("Choose 150, 300 or 600 dpi.") }
+        try region.validate()
+        self.dpi = dpi
+        self.color = color
+        self.format = format
+        self.region = region
+    }
+}

@@ -1,0 +1,50 @@
+import XCTest
+
+@testable import G3010Kit
+
+final class ModelTests: XCTestCase {
+    func testHostValidation() throws {
+        for host in ["10.0.0.31", "172.16.12.2", "172.31.2.4", "192.168.5.103", "169.254.19.1"] {
+            XCTAssertTrue(try PrinterHost(host).isAddress)
+        }
+        XCTAssertEqual(try PrinterHost("PIXMA-1.LOCAL.").description, "pixma-1.local")
+        for bad in [
+            "", ".", "a..local", ".local", "a.local..", "-v", "-p.local", "a-.local", "a@p.local",
+            "http://printer.local", "a/b.local", "a.local:80", "aa\n.local", "é.local", "127.0.0.1",
+            "192.168.08.1", "192.168.1.1.", "172.32.0.1", "10.2.3.256", "10.2.3",
+            "8.8.8.8", "1.2.3.4.example.org", String(repeating: "a", count: 64) + ".local",
+        ] {
+            XCTAssertThrowsError(try PrinterHost(bad), bad)
+        }
+    }
+
+    func testQueueAndTransport() throws {
+        XCTAssertEqual(try QueueName().description, "Canon_G3010")
+        for bad in ["-x", "Office printer", "x/y", "x\t", ".", "", String(repeating: "a", count: 128)] {
+            XCTAssertThrowsError(try QueueName(bad))
+        }
+        let host = try PrinterHost("test.local.")
+        XCTAssertEqual(Printer.lpdHost(in: Printer(host: host).printURI), host)
+        XCTAssertNil(Printer.lpdHost(in: "lpd://printer.local/admin"))
+        let uuid = UUID()
+        XCTAssertEqual(Printer.serviceID(in: Printer(host: host, uuid: uuid).printURI), uuid)
+        XCTAssertNil(Printer.serviceID(in: "dnssd://other/?uuid=\(uuid)"))
+    }
+
+    func testPhysicalBoundsAndRounding() throws {
+        let bed = Platen(width: 8500, height: 11680)
+        XCTAssertEqual(try Paper.full.region.wsd(on: bed), ScanRegion(width: 8500, height: 11680))
+        XCTAssertEqual(try Paper.a4.region.wsd(on: bed), ScanRegion(width: 8267, height: 11680))
+        XCTAssertEqual(try Paper.letter.region.wsd(on: bed), ScanRegion(width: 8500, height: 11000))
+        let crop = ScanRegion(x: 1, y: 30, width: 10, height: 150)
+        XCTAssertEqual(try crop.wsd(on: bed), ScanRegion(x: 3, y: 100, width: 34, height: 500))
+        XCTAssertThrowsError(try crop.wsd(on: Platen(width: 8500, height: 11680, minWidth: 100)))
+        XCTAssertThrowsError(try ScanRegion(x: 2550, width: 1, height: 1).wsd(on: bed))
+        XCTAssertThrowsError(try ScanSettings(region: ScanRegion(x: Int.max, width: 1, height: 5)))
+        XCTAssertThrowsError(try ScanSettings(region: ScanRegion(width: -1, height: 0)))
+        XCTAssertThrowsError(try ScanSettings(dpi: 1200))
+        XCTAssertEqual(try ScanSettings().region, Paper.a4.region)
+        XCTAssertEqual(ScanFormat(extension: "JPG"), .jpeg)
+        XCTAssertEqual(ScanFormat(extension: "tif"), .tiff)
+    }
+}
