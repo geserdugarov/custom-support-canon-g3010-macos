@@ -116,6 +116,9 @@ struct ScannerProfile: Equatable {
             width: measurement(max, "Width"), height: measurement(max, "Height"),
             minWidth: measurement(min, "Width", fallback: 1),
             minHeight: measurement(min, "Height", fallback: 1))
+        guard platen.minWidth <= platen.width, platen.minHeight <= platen.height else {
+            throw Problem("Inconsistent flatbed limits.")
+        }
         let dpi = try glass.required("PlatenResolutions")
         let xs = try dpi.required("Widths").elements("Width").compactMap { Int($0.text) }
         let ys = try dpi.required("Heights").elements("Height").compactMap { Int($0.text) }
@@ -136,6 +139,8 @@ struct ScannerProfile: Equatable {
             throw Problem("The scanner does not offer the requested resolution or color mode.")
         }
         let r = try settings.region.wsd(on: platen)
+        // WS-Scan requires the input media to cover the far edges of a
+        // nonzero crop, even though only the selected rectangle is returned.
         let lossless = formats.first { $0 == "png" || $0 == "tiff-single-uncompressed" }
         let format = settings.format == .jpeg ? formats[0] : lossless ?? formats[0]
         return """
@@ -148,7 +153,7 @@ struct ScannerProfile: Equatable {
             <w:DocumentParameters>
               <w:Format>\(format)</w:Format><w:ImagesToTransfer>1</w:ImagesToTransfer>
               <w:InputSize><w:InputMediaSize>
-                <w:Width>\(r.width)</w:Width><w:Height>\(r.height)</w:Height>
+                <w:Width>\(r.x + r.width)</w:Width><w:Height>\(r.y + r.height)</w:Height>
               </w:InputMediaSize></w:InputSize>
               <w:InputSource>Platen</w:InputSource>
               <w:MediaSides><w:MediaFront>
