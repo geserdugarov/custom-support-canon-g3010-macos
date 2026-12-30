@@ -11,6 +11,7 @@ public enum Command {
           g3010 scan [--host HOST | --ip ADDRESS] [--queue NAME] [--list]
                      [--resolution 150|300|600] [--mode color|gray] [--paper a4|letter|full]
                      [--format jpeg|png|tiff|pdf] [--output FILE]
+          g3010 bridge run [--host HOST | --ip ADDRESS] [--queue NAME] [--uuid UUID]
           g3010 --version   Print the version
         """
 
@@ -28,6 +29,8 @@ public enum Command {
                 return
             }
             switch arguments.first {
+            case "bridge" where args.first == "run":
+                try Bridge.select(Array(args.dropFirst())).run()
             case "scan": try ScanCommand(args).run()
             case "install":
                 let options = try Options(

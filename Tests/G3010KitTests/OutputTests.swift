@@ -6,14 +6,14 @@ import XCTest
 @testable import G3010Kit
 
 extension ScanFixtures {
-    static func sample() throws -> Data {
+    static func sample(width: Int = 300, height: Int = 150) throws -> Data {
         let canvas = try XCTUnwrap(
             CGContext(
-                data: nil, width: 300, height: 150, bitsPerComponent: 8,
+                data: nil, width: width, height: height, bitsPerComponent: 8,
                 bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
         canvas.setFillColor(red: 0.9, green: 0.1, blue: 0.4, alpha: 1)
-        canvas.fill(CGRect(x: 0, y: 0, width: 300, height: 150))
+        canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
         let output = NSMutableData()
         let target = try XCTUnwrap(
             CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil))
