@@ -5,7 +5,7 @@ set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 cd "${0:A:h:h}"
 work=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/g3010-build.XXXXXXXX")
-trap '/bin/rm -rf -- "$work"' EXIT
+trap '/bin/rm -r -- "$work"' EXIT
 /bin/mkdir -p dist
 for arch in arm64 x86_64; do
     slice="$work/$arch"

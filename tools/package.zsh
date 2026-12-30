@@ -5,7 +5,7 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export COPYFILE_DISABLE=1
 cd "${0:A:h:h}"
 work=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/g3010-package.XXXXXXXX")
-trap '/bin/rm -rf -- "$work"' EXIT
+trap '/bin/rm -r -- "$work"' EXIT
 version=$(dist/g3010 --version)
 version="${version#g3010 }"
 [[ "$version" == <->.<->.<-> ]] || exit 1
@@ -17,7 +17,14 @@ root="$work/payload"
     --identifier local.g3010.tools --version "$version" "$work/$name.pkg"
 /usr/sbin/pkgutil --expand-full "$work/$name.pkg" "$work/expanded"
 [[ ! -e "$work/expanded/Scripts" ]]
-/usr/bin/cmp dist/g3010 "$work/expanded/Payload/usr/local/bin/g3010"
+# Inspect the expanded files. pkgutil --payload-files also lists virtual
+# AppleDouble records used by Installer to carry macOS file metadata.
+if [[ -n "$(/usr/bin/find "$work/expanded/Payload" -name '._*' -print)" ]]; then
+    print -u2 'Unexpected AppleDouble file in expanded payload'
+    exit 1
+fi
+/usr/bin/diff -qr "$root" "$work/expanded/Payload"
+/usr/bin/codesign --verify --strict --all-architectures "$work/expanded/Payload/usr/local/bin/g3010"
 artifacts=("$name.pkg")
 if [[ -d .git || -f .git ]] && /usr/bin/git diff --quiet HEAD -- && \
     [[ -z "$(/usr/bin/git ls-files --others --exclude-standard)" ]]; then
