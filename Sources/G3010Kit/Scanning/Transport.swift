@@ -109,7 +109,8 @@ final class HTTPReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendable 
         } else if let response = task.response as? HTTPURLResponse {
             reply = HTTPReply(
                 status: response.statusCode,
-                contentType: response.value(forHTTPHeaderField: "Content-Type") ?? "", data: data)
+                contentType: response.value(forHTTPHeaderField: "Content-Type") ?? "", data: data,
+                location: response.value(forHTTPHeaderField: "Location"))
         }
     }
 }

@@ -60,6 +60,7 @@ struct HTTPReply: Sendable {
     let status: Int
     let contentType: String
     let data: Data
+    var location: String?
 }
 
 struct ScannerBusy: Error, CustomStringConvertible {
