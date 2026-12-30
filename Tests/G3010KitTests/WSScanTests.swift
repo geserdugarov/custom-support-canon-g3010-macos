@@ -1,0 +1,78 @@
+import XCTest
+
+@testable import G3010Kit
+
+final class WSScanTests: XCTestCase {
+    typealias Fixture = ScanFixtures
+
+    func testRejectMalformedAndUnboundedXML() throws {
+        for text in [
+            "", "<a><b></a>", "<!DOCTYPE a><a/>", "<a/>\u{0}", "<a/><b/>",
+            String(repeating: "<a>", count: 45) + String(repeating: "</a>", count: 45),
+            "<a>" + String(repeating: "<b/>", count: 4100) + "</a>",
+        ] {
+            XCTAssertThrowsError(try Element.parse(Data(text.utf8)))
+        }
+        XCTAssertThrowsError(try Element.parse(Data(repeating: 32, count: 1_048_577)))
+        let parsed = try Element.parse(Data("<q xmlns='urn:test'><a><![CDATA[text]]>&amp;</a></q>".utf8))
+        XCTAssertEqual(parsed["a"]?.text, "text&")
+    }
+
+    func testBuildTicketFromScannerCapabilities() throws {
+        let response = try WSOperation.query.response(Fixture.reply(.query, Fixture.configuration)).0
+        let profile = try ScannerProfile(response)
+        XCTAssertEqual(profile.resolutions, [150, 300])
+        XCTAssertEqual(profile.colors, [.color, .gray])
+        XCTAssertThrowsError(try profile.ticket(for: ScanSettings(dpi: 600)))
+        let full = try ScanSettings(dpi: 150, color: .gray, format: .tiff, region: Paper.full.region)
+        let ticket = try profile.ticket(for: full)
+        let xml = WSOperation.create.envelope(to: Fixture.endpoint, body: ticket)
+        let root = try Element.parse(xml)
+        XCTAssertEqual(root["Header"]?["To"]?.text, Fixture.endpoint.absoluteString)
+        XCTAssertEqual(root["Header"]?["Action"]?.text, WSOperation.scan + "/CreateScanJob")
+        let job = try root.required("Body").required("CreateScanJobRequest").required("ScanTicket")
+        let document = try job.required("DocumentParameters")
+        XCTAssertEqual(document["Format"]?.text, "png")
+        XCTAssertEqual(document["InputSource"]?.text, "Platen")
+        XCTAssertEqual(document["ImagesToTransfer"]?.text, "1")
+        let front = try document.required("MediaSides").required("MediaFront")
+        XCTAssertEqual(front["ColorProcessing"]?.text, "Grayscale8")
+        XCTAssertEqual(front["Resolution"]?["Width"]?.text, "150")
+        XCTAssertEqual(front["ScanRegion"]?["ScanRegionHeight"]?.text, "11680")
+        XCTAssertEqual(front["ScanRegion"]?["ScanRegionWidth"]?.text, "8500")
+        XCTAssertThrowsError(try ScannerProfile(Element.parse(Data("<a/>".utf8))))
+    }
+
+    func testJobTokensRemainData() throws {
+        let response = try WSOperation.create.response(Fixture.reply(.create, Fixture.job)).0
+        let job = try WSJob(response)
+        XCTAssertEqual(job.id, 17)
+        let data = WSOperation.retrieve.envelope(to: Fixture.endpoint, body: job.retrieval)
+        let xml = try Element.parse(data)
+        XCTAssertEqual(xml["Body"]?["RetrieveImageRequest"]?["JobToken"]?.text, "token&tag<2")
+        XCTAssertFalse(job.cancellation.contains("token"))
+        XCTAssertThrowsError(try WSJob(Element.parse(Data("<a><JobId>5</JobId></a>".utf8))))
+    }
+
+    func testBinaryMultipartWithBoundaryLikeBytes() throws {
+        let binary = Data([255, 216, 0, 0]) + Data("\r\n--Example42-not-a-boundary".utf8) + Data([255, 217])
+        let result = try WSOperation.retrieve.response(Fixture.multipart(binary))
+        XCTAssertEqual(try result.1?.resolve(result.0), binary)
+        let bad = try WSOperation.retrieve.response(Fixture.multipart(binary, reference: "wrong"))
+        XCTAssertThrowsError(try bad.1?.resolve(bad.0))
+        let complete = Fixture.multipart(binary)
+        XCTAssertThrowsError(try MTOM(complete.data.dropLast(8), type: complete.contentType))
+        XCTAssertThrowsError(try MTOM(complete.data, type: "multipart/related"))
+    }
+
+    func testFaultsAndUnexpectedReplies() throws {
+        for status in [200, 500] {
+            XCTAssertThrowsError(try WSOperation.create.response(Fixture.soap(Fixture.busy, status: status)))
+            {
+                XCTAssertTrue($0 is ScannerBusy)
+            }
+        }
+        XCTAssertThrowsError(try WSOperation.query.response(Fixture.reply(.create, Fixture.job)))
+        XCTAssertThrowsError(try WSOperation.query.response(Fixture.soap("<bad/>")))
+    }
+}
