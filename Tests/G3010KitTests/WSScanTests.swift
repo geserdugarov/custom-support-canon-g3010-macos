@@ -26,7 +26,7 @@ final class WSScanTests: XCTestCase {
         XCTAssertThrowsError(try profile.ticket(for: ScanSettings(dpi: 600)))
         let full = try ScanSettings(dpi: 150, color: .gray, format: .tiff, region: Paper.full.region)
         let ticket = try profile.ticket(for: full)
-        let xml = WSOperation.create.envelope(to: Fixture.endpoint, body: ticket)
+        let xml = WSOperation.create.envelope(to: Fixture.endpoint, body: ticket.xml)
         let root = try Element.parse(xml)
         XCTAssertEqual(root["Header"]?["To"]?.text, Fixture.endpoint.absoluteString)
         XCTAssertEqual(root["Header"]?["Action"]?.text, WSOperation.scan + "/CreateScanJob")
@@ -37,6 +37,7 @@ final class WSScanTests: XCTestCase {
         XCTAssertEqual(document["ImagesToTransfer"]?.text, "1")
         let front = try document.required("MediaSides").required("MediaFront")
         XCTAssertEqual(front["ColorProcessing"]?.text, "Grayscale8")
+        XCTAssertEqual(front["Resolution"]?.attributes["w:MustHonor"], "true")
         XCTAssertEqual(front["Resolution"]?["Width"]?.text, "150")
         XCTAssertEqual(front["ScanRegion"]?["ScanRegionHeight"]?.text, "11680")
         XCTAssertEqual(front["ScanRegion"]?["ScanRegionWidth"]?.text, "8500")
@@ -52,6 +53,20 @@ final class WSScanTests: XCTestCase {
         XCTAssertEqual(xml["Body"]?["RetrieveImageRequest"]?["JobToken"]?.text, "token&tag<2")
         XCTAssertFalse(job.cancellation.contains("token"))
         XCTAssertThrowsError(try WSJob(Element.parse(Data("<a><JobId>5</JobId></a>".utf8))))
+    }
+
+    func testOpaqueJobTokensPreserveDecodedWhitespaceAndSizeLimit() throws {
+        func job(_ token: String) throws -> WSJob {
+            let body = "<JobId>17</JobId><JobToken>\(token)</JobToken>"
+            return try WSJob(WSOperation.create.response(Fixture.reply(.create, body)).0)
+        }
+        let spaced = try job(" \t<![CDATA[a1&<]]>&#13;\n ")
+        let data = WSOperation.retrieve.envelope(to: Fixture.endpoint, body: spaced.retrieval)
+        let xml = try Element.parse(data)
+        XCTAssertEqual(xml["Body"]?["RetrieveImageRequest"]?["JobToken"]?.content, " \ta1&<\r\n ")
+        XCTAssertNoThrow(try job("a" + String(repeating: " ", count: 4095)))
+        XCTAssertThrowsError(try job("a" + String(repeating: " ", count: 4096)))
+        XCTAssertThrowsError(try job(""))
     }
 
     func testBinaryMultipartWithBoundaryLikeBytes() throws {

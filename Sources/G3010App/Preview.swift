@@ -13,6 +13,11 @@
             precondition(check.destination == ["--queue", "Office"] && check.identity == check.destination)
             check.host = " printer.local "
             precondition(check.destination == ["--queue", "Office", "--host", "printer.local"])
+            check.queue = ""
+            precondition(
+                check.destination == ["--host", "printer.local"] && check.identity == check.destination)
+            check.host = ""
+            precondition(check.destination.isEmpty && check.identity.isEmpty)
             check.run(["doctor", "--offline"] + check.queueOptions, progress: "Checking…", success: "Done")
             let deadline = Date().addingTimeInterval(10)
             while check.busy != nil, Date() < deadline {

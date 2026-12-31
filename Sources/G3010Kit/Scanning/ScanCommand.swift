@@ -65,7 +65,7 @@ extension WSScanner {
     func scan(_ settings: ScanSettings, cancel: Cancellation) throws -> Data {
         let image = try ScannerLock().withLock { try read(settings, cancel: cancel) }
         try cancel.check()
-        return try ScanImage.convert(image, settings: settings)
+        return try image.convert()
     }
 }
 

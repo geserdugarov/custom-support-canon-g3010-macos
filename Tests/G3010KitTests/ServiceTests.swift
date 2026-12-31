@@ -49,6 +49,20 @@ final class ServiceTests: XCTestCase {
             try ScanSettings(dpi: 600, format: .pdf, region: ScanRegion(width: 600, height: 900)))
     }
 
+    func testPixelRegionsRoundBothEdgesAtTheBedBoundary() throws {
+        let pixels = ScanFixtures.ticket(
+            """
+            <scan:XResolution>600</scan:XResolution>
+            <pwg:ScanRegion>
+              <pwg:ContentRegionUnits>escl:Pixels</pwg:ContentRegionUnits>
+              <pwg:XOffset>1</pwg:XOffset><pwg:YOffset>3</pwg:YOffset>
+              <pwg:Width>5101</pwg:Width><pwg:Height>7013</pwg:Height>
+            </pwg:ScanRegion>
+            """)
+        XCTAssertEqual(
+            try ESCL.settings(pixels).region, ScanRegion(x: 1, y: 2, width: 2550, height: 3506))
+    }
+
     func testInvalidTicketsNeverScan() throws {
         let service = ScanService(uuid: UUID()) { _, _ in
             XCTFail("Unexpected scan")
@@ -101,12 +115,19 @@ final class ServiceTests: XCTestCase {
         let started = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
         let finished = DispatchSemaphore(value: 0)
-        let service = ScanService(uuid: UUID()) { _, cancellation in
+        let service = ScanService(uuid: UUID()) { settings, cancellation in
+            if settings.format == .jpeg { return Data([1]) }
             started.signal()
             XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
             try cancellation.check()
             return Data([1])
         }
+        let first = BridgeRequest(method: "POST", path: "/eSCL/ScanJobs", body: ScanFixtures.ticket(""))
+        let completed = try XCTUnwrap(service.handle(first).location)
+        let consumed = BridgeRequest(method: "GET", path: completed + "/NextDocument")
+        XCTAssertEqual(service.handle(consumed).status, 200)
+        let pending = try XCTUnwrap(service.handle(first).location)
+        let queued = BridgeRequest(method: "GET", path: pending + "/NextDocument")
         let path = try XCTUnwrap(service.handle(ScanFixtures.post).location)
         let next = BridgeRequest(method: "GET", path: path + "/NextDocument")
         DispatchQueue.global().async {
@@ -115,11 +136,14 @@ final class ServiceTests: XCTestCase {
         }
         XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
         XCTAssertEqual(service.handle(next).status, 503)
+        XCTAssertEqual(service.handle(queued).status, 503)
+        XCTAssertEqual(service.handle(consumed).status, 404)
         XCTAssertEqual(try Element.parse(service.handle(status).data)["State"]?.text, "Processing")
         XCTAssertEqual(service.handle(BridgeRequest(method: "DELETE", path: path)).status, 200)
         release.signal()
         XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
         XCTAssertEqual(try Element.parse(service.handle(status).data)["State"]?.text, "Idle")
+        XCTAssertEqual(service.handle(queued).status, 200)
     }
 
     func testBoundPendingJobsExpireAndStop() throws {

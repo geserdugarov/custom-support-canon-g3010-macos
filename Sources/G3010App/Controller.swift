@@ -30,10 +30,9 @@ final class Controller: ObservableObject {
     private var found: (host: String, id: UUID?)?
     private var process: Process?
 
-    // An explicit queue bypasses the saved scanner host. Omit the default
-    // so Check Both and Scan agree when a login service is installed.
+    // Only a custom queue should bypass the saved scanner host.
     var queueOptions: [String] {
-        queue == Command.defaultQueue ? [] : ["--queue", queue]
+        queue.isEmpty || queue == Command.defaultQueue ? [] : ["--queue", queue]
     }
 
     var destination: [String] {

@@ -41,7 +41,9 @@ final class AgentTests: XCTestCase {
                 default: XCTFail("Unexpected launchctl operation")
                 }
                 return true
-            }, waitUntilReady: { _ in if !self.ready { throw Problem("timeout") } })
+            },
+            checkPort: { XCTAssertFalse(self.loaded) },
+            waitUntilReady: { _ in if !self.ready { throw Problem("timeout") } })
     }
 
     func testAgentLifecycleOnlyRemovesItsOwnFiles() throws {
@@ -100,6 +102,32 @@ final class AgentTests: XCTestCase {
         XCTAssertNil(try files.configuration())
         XCTAssertFalse(loaded)
         XCTAssertThrowsError(try agent.start())
+    }
+
+    func testForegroundBridgeWithSameUUIDCannotSatisfyAgentReadiness() throws {
+        let foreground = ScanService(uuid: bridge.uuid) { _, _ in throw Problem("Unexpected scan") }
+        let url = try serve(foreground.handle)
+        let port = UInt16(try XCTUnwrap(url.port))
+        XCTAssertTrue(Agent.responds(bridge.uuid, port: port))
+
+        var agent = agent()
+        agent.checkPort = {
+            XCTAssertFalse(self.loaded)
+            try LoopbackServer.checkAvailable(port: port)
+        }
+        agent.waitUntilReady = { _ in XCTFail("The foreground listener must prevent bootstrap") }
+        XCTAssertThrowsError(try agent.install(bridge))
+        XCTAssertFalse(loaded)
+        XCTAssertNil(try files.configuration())
+
+        try files.install(bridge, executable: Data("previous".utf8))
+        XCTAssertThrowsError(try agent.start())
+        XCTAssertFalse(loaded)
+        loaded = true
+        XCTAssertThrowsError(try agent.install(bridge))
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(try files.backupBinary(), Data("previous".utf8))
+        XCTAssertTrue(Agent.responds(bridge.uuid, port: port))
     }
 
     func testRejectForeignPlistAndSymlink() throws {

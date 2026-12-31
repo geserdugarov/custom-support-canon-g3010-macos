@@ -30,6 +30,21 @@ extension ScanFixtures {
 }
 
 final class OutputTests: XCTestCase {
+    private func assertOnlyHighlight(_ bytes: Data, size: CGSize) throws {
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(bytes as CFData, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        XCTAssertEqual(image.width, Int(size.width))
+        XCTAssertEqual(image.height, Int(size.height))
+        let canvas = try XCTUnwrap(
+            CGContext(
+                data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        canvas.draw(image, in: CGRect(origin: .zero, size: size))
+        let pixels = try XCTUnwrap(canvas.data).assumingMemoryBound(to: UInt8.self)
+        XCTAssertTrue((0..<(image.width * image.height)).allSatisfy { pixels[4 * $0 + 1] > 240 })
+    }
+
     func testOversizedFrameIsCroppedAtTheSelectedResolution() throws {
         let region = ScanRegion(x: 40, y: 20, width: 80, height: 40)
         for dpi in ScanSettings.resolutions {
@@ -39,19 +54,28 @@ final class OutputTests: XCTestCase {
                 width: 80 * dpi / 300, height: 40 * dpi / 300)
             let full = try ScanFixtures.sample(height: 200, highlight: rect)
             let bytes = try ScanImage.convert(full, settings: settings)
-            let source = try XCTUnwrap(CGImageSourceCreateWithData(bytes as CFData, nil))
-            let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
-            XCTAssertEqual(image.width, Int(rect.width))
-            XCTAssertEqual(image.height, Int(rect.height))
-            let canvas = try XCTUnwrap(
-                CGContext(
-                    data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
-                    bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
-            canvas.draw(image, in: CGRect(origin: .zero, size: rect.size))
-            let pixels = try XCTUnwrap(canvas.data).assumingMemoryBound(to: UInt8.self)
-            XCTAssertTrue((0..<(image.width * image.height)).allSatisfy { pixels[4 * $0 + 1] > 240 })
+            try assertOnlyHighlight(bytes, size: rect.size)
         }
+    }
+
+    func testWholeMediaWithOnePixelMarginsKeepsTheRequestedOrigin() throws {
+        let region = ScanRegion(x: 1, y: 1, width: 100, height: 80)
+        let settings = try ScanSettings(format: .png, region: region)
+        let rect = CGRect(x: 1, y: 1, width: 100, height: 80)
+        let full = try ScanFixtures.sample(width: 101, height: 81, highlight: rect)
+        let ticket = try region.wsd(on: Platen(width: 8500, height: 11680))
+        for geometry in [nil, ticket] {
+            let frame = ScanImage(bytes: full, settings: settings, regionInMils: geometry)
+            try assertOnlyHighlight(frame.convert(), size: rect.size)
+        }
+    }
+
+    func testAlreadyCroppedFrameCanRoundUpByOnePixel() throws {
+        let region = ScanRegion(x: 50, y: 20, width: 100, height: 80)
+        let settings = try ScanSettings(format: .png, region: region)
+        let rect = CGRect(x: 0, y: 0, width: 100, height: 80)
+        let cropped = try ScanFixtures.sample(width: 101, height: 81, highlight: rect)
+        try assertOnlyHighlight(ScanImage.convert(cropped, settings: settings), size: rect.size)
     }
 
     func testCropRejectsAmbiguousMarginsAndDisablesFullFrameJPEGPassThrough() throws {
@@ -86,6 +110,17 @@ final class OutputTests: XCTestCase {
         }
         XCTAssertThrowsError(try ScanImage.convert(Data("not an image".utf8), settings: ScanSettings()))
         XCTAssertThrowsError(try ScanImage.convert(sample.prefix(20), settings: ScanSettings()))
+    }
+
+    func testTruncatedJPEGIsRejectedBeforePassThroughOrConversion() throws {
+        let settings = try ScanSettings()
+        let jpeg = try ScanImage.convert(ScanFixtures.sample(width: 600, height: 600), settings: settings)
+        XCTAssertEqual(try ScanImage.convert(jpeg, settings: settings), jpeg)
+        for format in ScanFormat.allCases {
+            let target = try ScanSettings(format: format)
+            XCTAssertThrowsError(try ScanImage.convert(jpeg.prefix(jpeg.count / 2), settings: target))
+            XCTAssertThrowsError(try ScanImage.convert(jpeg.dropLast(), settings: target))
+        }
     }
 
     func testPDFHasCorrectPhysicalDimensions() throws {

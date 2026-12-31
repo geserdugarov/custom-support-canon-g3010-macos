@@ -1,3 +1,4 @@
+import ImageIO
 import XCTest
 
 @testable import G3010Kit
@@ -8,6 +9,8 @@ final class ScannerTests: XCTestCase {
     private final class Device: ScanTransport {
         var calls: [String] = []
         var creationErrors = 0
+        var configuration = Fixture.configuration
+        var job = Fixture.job
         var onCreate: () -> Void = {}
         var retrieve: () throws -> HTTPReply = { Fixture.multipart(Data([27, 0, 255])) }
 
@@ -20,14 +23,14 @@ final class ScannerTests: XCTestCase {
             calls.append(op.name)
             switch op.name {
             case "GetScannerElementsRequest":
-                return Fixture.reply(.query, Fixture.configuration)
+                return Fixture.reply(.query, configuration)
             case "CreateScanJobRequest":
                 if creationErrors > 0 {
                     creationErrors -= 1
                     return Fixture.soap(Fixture.busy, status: 500)
                 }
                 onCreate()
-                return Fixture.reply(.create, Fixture.job)
+                return Fixture.reply(.create, job)
             case "RetrieveImageRequest":
                 XCTAssertEqual(timeout, 300)
                 XCTAssertEqual(op["JobToken"]?.text, "token&tag<2")
@@ -52,7 +55,7 @@ final class ScannerTests: XCTestCase {
     func testRetryBusyThenReadOneImage() throws {
         device.creationErrors = 1
         let output = try scanner.read(ScanSettings(), cancel: Cancellation())
-        XCTAssertEqual(output, Data([27, 0, 255]))
+        XCTAssertEqual(output.bytes, Data([27, 0, 255]))
         XCTAssertEqual(
             device.calls,
             [
@@ -67,6 +70,40 @@ final class ScannerTests: XCTestCase {
             XCTAssertTrue($0 is ScannerBusy)
         }
         XCTAssertEqual(device.calls.count, 6)
+    }
+
+    func testWholeMediaIsCroppedUsingThePhysicalPlatenEdges() throws {
+        let settings = try ScanSettings(
+            format: .png, region: ScanRegion(x: 300, y: 300, width: 2251, height: 3208))
+        device.retrieve = { Fixture.multipart(try Fixture.sample(width: 2550, height: 3504)) }
+        let bytes = try scanner.read(settings, cancel: Cancellation()).convert()
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(bytes as CFData, nil))
+        let page = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        XCTAssertEqual(page.width, 2250)
+        XCTAssertEqual(page.height, 3204)
+    }
+
+    func testSubstitutedOrInvalidResolutionCancelsBeforeRetrieval() throws {
+        device.configuration = Fixture.configuration.replacingOccurrences(
+            of: "</Heights>", with: "<Height>600</Height></Heights>")
+        let settings = try ScanSettings(dpi: 600, format: .pdf)
+        for (x, y) in [(300, 300), (600, 300), (300, 600), (0, 600), (600, 600)] {
+            device.calls = []
+            device.job =
+                Fixture.job + """
+                    <DocumentFinalParameters><MediaSides><MediaFront><Resolution>
+                    <Width>\(x)</Width><Height>\(y)</Height>
+                    </Resolution></MediaFront></MediaSides></DocumentFinalParameters>
+                    """
+            if x == 600 && y == 600 {
+                XCTAssertNoThrow(try scanner.read(settings, cancel: Cancellation()))
+                XCTAssertEqual(device.calls.last, "RetrieveImageRequest")
+            } else {
+                XCTAssertThrowsError(try scanner.read(settings, cancel: Cancellation()))
+                XCTAssertEqual(
+                    device.calls, ["GetScannerElementsRequest", "CreateScanJobRequest", "CancelJobRequest"])
+            }
+        }
     }
 
     func testInterruptedCreationCancelsExactlyOnce() {

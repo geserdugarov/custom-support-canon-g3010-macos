@@ -75,7 +75,7 @@ struct WSJob: Equatable {
         guard let value = try UInt32(response.required("JobId").text) else {
             throw Problem("Invalid WS-Scan job number.")
         }
-        let token = try response.required("JobToken").text
+        let token = try response.required("JobToken").content
         guard (1...4096).contains(token.utf8.count) else { throw Problem("Invalid WS-Scan job token.") }
         id = value
         self.token = token
@@ -88,6 +88,23 @@ struct WSJob: Equatable {
         <w:DocumentDescription><w:DocumentName>Page</w:DocumentName></w:DocumentDescription>
         \(cancellation)<w:JobToken>\(token.xmlText)</w:JobToken>
         """
+    }
+}
+
+struct WSTicket {
+    let xml: String
+    let regionInMils: ScanRegion
+    let dpi: Int
+
+    func validateResolution(in response: Element) throws {
+        // MustHonor covers devices that omit the final parameters. If the
+        // scanner reports its settings, verify both axes before retrieval.
+        guard response["DocumentFinalParameters"] != nil else { return }
+        let resolution = try response.required("DocumentFinalParameters")
+            .required("MediaSides").required("MediaFront").required("Resolution")
+        guard try Int(resolution.required("Width").text) == dpi,
+            try Int(resolution.required("Height").text) == dpi
+        else { throw Problem("The scanner did not honor the requested \(dpi) dpi resolution.") }
     }
 }
 
@@ -134,7 +151,7 @@ struct ScannerProfile: Equatable {
         }
     }
 
-    func ticket(for settings: ScanSettings) throws -> String {
+    func ticket(for settings: ScanSettings) throws -> WSTicket {
         guard resolutions.contains(settings.dpi), colors.contains(settings.color) else {
             throw Problem("The scanner does not offer the requested resolution or color mode.")
         }
@@ -143,7 +160,7 @@ struct ScannerProfile: Equatable {
         // nonzero crop, even though only the selected rectangle is returned.
         let lossless = formats.first { $0 == "png" || $0 == "tiff-single-uncompressed" }
         let format = settings.format == .jpeg ? formats[0] : lossless ?? formats[0]
-        return """
+        let xml = """
             <w:ScanTicket>
             <w:JobDescription>
               <w:JobName>Flatbed</w:JobName>
@@ -158,7 +175,9 @@ struct ScannerProfile: Equatable {
               <w:InputSource>Platen</w:InputSource>
               <w:MediaSides><w:MediaFront>
                 <w:ColorProcessing>\(settings.color.protocolName)</w:ColorProcessing>
-                <w:Resolution><w:Width>\(settings.dpi)</w:Width><w:Height>\(settings.dpi)</w:Height></w:Resolution>
+                <w:Resolution w:MustHonor="true">
+                  <w:Width>\(settings.dpi)</w:Width><w:Height>\(settings.dpi)</w:Height>
+                </w:Resolution>
                 <w:ScanRegion>
                   <w:ScanRegionXOffset>\(r.x)</w:ScanRegionXOffset>
                   <w:ScanRegionYOffset>\(r.y)</w:ScanRegionYOffset>
@@ -169,5 +188,6 @@ struct ScannerProfile: Equatable {
             </w:DocumentParameters>
             </w:ScanTicket>
             """
+        return WSTicket(xml: xml, regionInMils: r, dpi: settings.dpi)
     }
 }

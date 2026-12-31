@@ -165,9 +165,13 @@ final class ScanService: @unchecked Sendable {
         let job = try lock.withLock {
             prune()
             guard !stopping, let job = jobs[id] else { throw BridgeReply(404) }
-            if job.state == .aborted { throw BridgeReply(409) }
-            if active != nil { throw BridgeReply(503) }
-            guard job.state == .pending else { throw BridgeReply(404) }
+            switch job.state {
+            case .complete, .cancelled: throw BridgeReply(404)
+            case .aborted: throw BridgeReply(409)
+            case .active: throw BridgeReply(503)
+            case .pending:
+                guard active == nil else { throw BridgeReply(503) }
+            }
             active = id
             jobs[id]?.state = .active
             return job

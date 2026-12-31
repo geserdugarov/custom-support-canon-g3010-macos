@@ -3,13 +3,26 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-enum ScanImage {
-    /// Only accept the single-page raster types negotiated with the printer.
+/// Keep the returned attachment and the geometry of its successful ticket
+/// together while the caller releases the scanner lock before conversion.
+struct ScanImage {
+    let bytes: Data
+    let settings: ScanSettings
+    let regionInMils: ScanRegion?
+
     static func convert(_ bytes: Data, settings: ScanSettings) throws -> Data {
+        try ScanImage(bytes: bytes, settings: settings, regionInMils: nil).convert()
+    }
+
+    /// Only accept the single-page raster types negotiated with the printer.
+    func convert() throws -> Data {
         let invalid = Problem("The scanner returned an incomplete or unsupported image.")
         guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
             let sourceType = CGImageSourceGetType(source) as String?,
             [UTType.jpeg, .tiff, .png].map(\.identifier).contains(sourceType),
+            // Image I/O can report a complete image even when the JPEG
+            // stream was cut off before its end-of-image marker.
+            sourceType != UTType.jpeg.identifier || bytes.suffix(2).elementsEqual([0xFF, 0xD9]),
             CGImageSourceGetCount(source) == 1, CGImageSourceGetStatus(source) == .statusComplete,
             let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
             let width = properties[kCGImagePropertyPixelWidth] as? Int,
@@ -21,11 +34,11 @@ enum ScanImage {
             CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
         else { throw invalid }
 
-        let selected = try selection(in: image, settings: settings)
+        let selected = try selection(in: image)
         let gray = settings.color == .gray && selected.colorSpace?.model != .monochrome
         let page = try gray ? grayscale(selected) : selected
         let dpi = settings.dpi
-        if settings.format == .pdf { return try pdf(page, dpi: dpi) }
+        if settings.format == .pdf { return try pdf(page) }
         // Avoid a second lossy pass when a complete JPEG already carries
         // the requested pixel density.
         if settings.format == .jpeg, sourceType == UTType.jpeg.identifier, !gray,
@@ -56,19 +69,22 @@ enum ScanImage {
 
     /// Some devices return the whole input media, including the margins
     /// before the requested region. Never pass that whole frame to the client.
-    private static func selection(in image: CGImage, settings: ScanSettings) throws -> CGImage {
+    private func selection(in image: CGImage) throws -> CGImage {
         let invalid = Problem("The returned image does not match the requested scan region.")
-        func pixels(_ units: Int) -> Int { (units * settings.dpi + 150) / 300 }
+        let r = regionInMils ?? settings.region
+        let scale = regionInMils == nil ? 300 : 1000
+        func pixels(_ units: Int) -> Int { (units * settings.dpi + scale / 2) / scale }
         func bounds(_ extent: Int, offset: Int, length: Int) throws -> Range<Int> {
-            let size = max(1, pixels(length))
-            // WS-Scan rounds the edges to thousandths of an inch. Accept
-            // one pixel of rounding or a shorter image at the platen edge.
-            if extent <= size + 1 { return 0..<min(size, extent) }
             let origin = pixels(offset)
-            guard origin < extent, extent >= origin + size - 1 else { throw invalid }
-            return origin..<min(origin + size, extent)
+            let end = max(origin + 1, pixels(offset + length))
+            // Exact input-media dimensions take precedence over the one-pixel
+            // rounding allowance for a scanner that already cropped the page.
+            if extent == end { return origin..<end }
+            let size = end - origin
+            if extent <= size + 1 { return 0..<min(size, extent) }
+            guard origin < extent, extent >= end - 1 else { throw invalid }
+            return origin..<min(end, extent)
         }
-        let r = settings.region
         let x = try bounds(image.width, offset: r.x, length: r.width)
         let y = try bounds(image.height, offset: r.y, length: r.height)
         if x.count == image.width, y.count == image.height { return image }
@@ -77,7 +93,7 @@ enum ScanImage {
         return result
     }
 
-    private static func grayscale(_ image: CGImage) throws -> CGImage {
+    private func grayscale(_ image: CGImage) throws -> CGImage {
         let failure = Problem("Cannot convert the scan to grayscale.")
         guard
             let context = CGContext(
@@ -90,9 +106,9 @@ enum ScanImage {
         return result
     }
 
-    private static func pdf(_ page: CGImage, dpi: Int) throws -> Data {
+    private func pdf(_ page: CGImage) throws -> Data {
         let output = NSMutableData()
-        let scale = 72 / CGFloat(dpi)
+        let scale = 72 / CGFloat(settings.dpi)
         var box = CGRect(x: 0, y: 0, width: CGFloat(page.width) * scale, height: CGFloat(page.height) * scale)
         guard let consumer = CGDataConsumer(data: output),
             let context = CGContext(consumer: consumer, mediaBox: &box, nil)

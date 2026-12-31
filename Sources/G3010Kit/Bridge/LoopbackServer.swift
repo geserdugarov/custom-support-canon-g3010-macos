@@ -13,6 +13,17 @@ final class LoopbackServer: Sendable {
         port: UInt16 = defaultPort, hostname: String,
         handle: @escaping @Sendable (BridgeRequest) -> BridgeReply
     ) throws {
+        (listener, self.port) = try Self.openListener(port: port)
+        self.hostname = hostname
+        self.handle = handle
+    }
+
+    static func checkAvailable(port: UInt16 = defaultPort) throws {
+        let (fd, _) = try openListener(port: port)
+        close(fd)
+    }
+
+    private static func openListener(port: UInt16) throws -> (Int32, UInt16) {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Problem("Cannot open the loopback socket.") }
         var reuse: Int32 = 1
@@ -33,10 +44,7 @@ final class LoopbackServer: Sendable {
             close(fd)
             throw Problem("Cannot listen on 127.0.0.1:\(port). \(message)")
         }
-        listener = fd
-        self.port = UInt16(bigEndian: address.sin_port)
-        self.hostname = hostname
-        self.handle = handle
+        return (fd, UInt16(bigEndian: address.sin_port))
     }
 
     deinit { close(listener) }

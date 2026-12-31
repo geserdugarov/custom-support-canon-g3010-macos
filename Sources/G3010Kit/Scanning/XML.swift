@@ -5,7 +5,7 @@ struct Element {
     let name: String
     let namespace: String?
     let attributes: [String: String]
-    fileprivate var content = ""
+    fileprivate(set) var content = ""
     fileprivate(set) var children: [Element] = []
 
     var text: String { content.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -87,5 +87,6 @@ extension String {
         replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\r", with: "&#13;")
     }
 }

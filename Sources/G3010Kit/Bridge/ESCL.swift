@@ -46,14 +46,18 @@ enum ESCL {
         case "Pixels", nil: scale = dpi
         default: throw invalid
         }
-        func coordinate(_ name: String, fallback: Int? = nil) throws -> Int {
-            let value = try area.number(name, fallback: fallback)
-            guard value <= 10_000 else { throw invalid }
-            return (value * 300 + scale / 2) / scale
+        func axis(_ offset: String, _ length: String) throws -> Range<Int> {
+            let start = try area.number(offset, fallback: 0)
+            let size = try area.number(length)
+            guard start <= 10_000, size <= 10_000 else { throw invalid }
+            // Rounding the offset and length separately can push the far
+            // edge past the bed when both are odd at 600 dpi.
+            func units(_ edge: Int) -> Int { (edge * 300 + scale / 2) / scale }
+            return units(start)..<units(start + size)
         }
-        return try ScanRegion(
-            x: coordinate("XOffset", fallback: 0), y: coordinate("YOffset", fallback: 0),
-            width: coordinate("Width"), height: coordinate("Height"))
+        let x = try axis("XOffset", "Width")
+        let y = try axis("YOffset", "Height")
+        return ScanRegion(x: x.lowerBound, y: y.lowerBound, width: x.count, height: y.count)
     }
 
     static func capabilities(uuid: UUID) -> String {

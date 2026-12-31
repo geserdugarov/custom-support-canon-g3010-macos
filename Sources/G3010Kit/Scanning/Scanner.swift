@@ -36,14 +36,17 @@ struct WSScanner {
         return try ScannerProfile(response)
     }
 
-    func read(_ settings: ScanSettings, cancel: Cancellation) throws -> Data {
-        let job = try begin(settings, cancel: cancel)
+    func read(_ settings: ScanSettings, cancel: Cancellation) throws -> ScanImage {
+        let (ticket, creation) = try begin(settings, cancel: cancel)
+        let job = try WSJob(creation)
         do {
             try cancel.check()
+            try ticket.validateResolution(in: creation)
             let (response, multipart) = try send(.retrieve, job.retrieval, cancel: cancel)
             guard let multipart else { throw Problem("Missing WS-Scan image attachment.") }
             try cancel.check()
-            return try multipart.resolve(response)
+            let bytes = try multipart.resolve(response)
+            return ScanImage(bytes: bytes, settings: settings, regionInMils: ticket.regionInMils)
         } catch {
             // A separate, short request can still reach the scanner when
             // the user has already interrupted the retrieval connection.
@@ -53,7 +56,7 @@ struct WSScanner {
         }
     }
 
-    private func begin(_ settings: ScanSettings, cancel: Cancellation) throws -> WSJob {
+    private func begin(_ settings: ScanSettings, cancel: Cancellation) throws -> (WSTicket, Element) {
         for attempt in 1...3 {
             do {
                 try cancel.check()
@@ -61,8 +64,8 @@ struct WSScanner {
                 try cancel.check()
                 // Finish this bounded exchange even after an interrupt, so a
                 // newly allocated job number is available for CancelJob.
-                let (response, _) = try send(.create, ticket, cancel: Cancellation())
-                return try WSJob(response)
+                let (response, _) = try send(.create, ticket.xml, cancel: Cancellation())
+                return (ticket, response)
             } catch is ScannerBusy where attempt < 3 {
                 let until = DispatchTime.now() + retryDelay * Double(attempt)
                 while DispatchTime.now() < until {

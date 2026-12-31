@@ -6,15 +6,16 @@ struct Agent {
     var launch: ([String], Bool) throws -> Bool = { args, quiet in
         try SystemCommand("/bin/launchctl", args).invoke(quiet: quiet)
     }
+    var checkPort: () throws -> Void = { try LoopbackServer.checkAvailable() }
     var waitUntilReady: (UUID) throws -> Void = Agent.waitForBridge
     private var domain: String { "gui/\(geteuid())" }
     private var target: String { "\(domain)/\(AgentFiles.label)" }
 
     func loaded() throws -> Bool { try launch(["print", target], true) }
 
-    static func responds(_ uuid: UUID) -> Bool {
+    static func responds(_ uuid: UUID, port: UInt16 = LoopbackServer.defaultPort) -> Bool {
         guard
-            let url = URL(string: "http://127.0.0.1:\(LoopbackServer.defaultPort)/eSCL/ScannerCapabilities"),
+            let url = URL(string: "http://127.0.0.1:\(port)/eSCL/ScannerCapabilities"),
             let response = try? HTTPReceiver(limit: 128 * 1024).load(
                 URLRequest(url: url), timeout: 1, cancel: Cancellation()),
             response.status == 200, let root = try? Element.parse(response.data),
@@ -66,14 +67,21 @@ struct Agent {
         }
         let payload = try Data(contentsOf: executable)
         if running { try unload() }
+        var replacingFiles = false
         do {
+            // A foreground bridge for the same printer can answer the UUID
+            // probe. Check for a conflicting listener after bootout.
+            try checkPort()
+            replacingFiles = true
             try files.install(bridge, executable: payload)
             try bootstrap()
             try waitUntilReady(bridge.uuid)
         } catch let original {
             do {
-                try unload()
-                try files.restore(previous, executable: backup)
+                if replacingFiles {
+                    try unload()
+                    try files.restore(previous, executable: backup)
+                }
                 if running { try bootstrap() }
             } catch {
                 throw Problem(
@@ -85,7 +93,10 @@ struct Agent {
 
     func start() throws {
         let bridge = try requireInstalled()
-        if try !loaded() { try bootstrap() }
+        if try !loaded() {
+            try checkPort()
+            try bootstrap()
+        }
         try waitUntilReady(bridge.uuid)
     }
 

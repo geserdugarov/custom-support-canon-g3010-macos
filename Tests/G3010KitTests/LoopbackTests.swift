@@ -3,10 +3,8 @@ import XCTest
 
 @testable import G3010Kit
 
-final class LoopbackTests: XCTestCase {
-    typealias Fixture = ScanFixtures
-
-    private func serve(_ handle: @escaping @Sendable (BridgeRequest) -> BridgeReply) throws -> URL {
+extension XCTestCase {
+    func serve(_ handle: @escaping @Sendable (BridgeRequest) -> BridgeReply) throws -> URL {
         let server = try LoopbackServer(port: 0, hostname: "pixma.local", handle: handle)
         let stop = Cancellation()
         let finished = DispatchSemaphore(value: 0)
@@ -20,13 +18,16 @@ final class LoopbackTests: XCTestCase {
         }
         return try XCTUnwrap(URL(string: "http://127.0.0.1:\(server.port)"))
     }
+}
+
+final class LoopbackTests: XCTestCase {
+    typealias Fixture = ScanFixtures
 
     private func get(_ url: URL, limit: Int = 1_048_576) throws -> HTTPReply {
         try HTTPReceiver(limit: limit).load(URLRequest(url: url), timeout: 3, cancel: Cancellation())
     }
 
-    func testRealHTTPFromESCLThroughWSScanAndBack() throws {
-        let sample = try Fixture.sample()
+    private func createScanReturning(_ sample: Data) throws -> URL {
         let device = try serve { request in
             XCTAssertEqual(request.path, "/wsd/scanservice.cgi")
             guard let op = try? Element.parse(request.body)["Body"]?.children.first else {
@@ -57,8 +58,7 @@ final class LoopbackTests: XCTestCase {
         let endpoint = device.appendingPathComponent("wsd/scanservice.cgi")
         let service = ScanService(uuid: UUID()) { settings, cancel in
             let scanner = WSScanner(endpoint: endpoint, transport: LocalHTTP())
-            let raw = try scanner.read(settings, cancel: cancel)
-            return try ScanImage.convert(raw, settings: settings)
+            return try scanner.read(settings, cancel: cancel).convert()
         }
         let bridge = try serve(service.handle)
         let create = bridge.appendingPathComponent("eSCL/ScanJobs")
@@ -69,7 +69,11 @@ final class LoopbackTests: XCTestCase {
         let job = try HTTPReceiver(limit: 4096).load(post, timeout: 2, cancel: Cancellation())
         XCTAssertEqual(job.status, 201)
         let path = try XCTUnwrap(job.location)
-        let page = bridge.appendingPathComponent(path).appendingPathComponent("NextDocument")
+        return bridge.appendingPathComponent(path).appendingPathComponent("NextDocument")
+    }
+
+    func testRealHTTPFromESCLThroughWSScanAndBack() throws {
+        let page = try createScanReturning(Fixture.sample())
         let response = try get(page)
         XCTAssertEqual(response.status, 200)
         XCTAssertEqual(response.contentType, "image/png")
@@ -77,6 +81,15 @@ final class LoopbackTests: XCTestCase {
         let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
         XCTAssertEqual(image.colorSpace?.model, .monochrome)
         XCTAssertEqual(try get(page).status, 404)
+    }
+
+    func testCompleteMultipartWithTruncatedJPEGAbortsTheJob() throws {
+        let jpeg = try ScanImage.convert(Fixture.sample(width: 600, height: 600), settings: ScanSettings())
+        let page = try createScanReturning(jpeg.prefix(jpeg.count / 2))
+        let response = try get(page)
+        XCTAssertEqual(response.status, 409)
+        XCTAssertTrue(response.data.isEmpty)
+        XCTAssertEqual(try get(page).status, 409)
     }
 
     func testTransportRejectsRedirectAndOversizedReply() throws {
@@ -129,11 +142,11 @@ extension LoopbackTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let output = ScanOutput(url: directory.appendingPathComponent("page.jpeg"))
-        let sample = try Fixture.sample()
         let settings = try ScanSettings()
+        let jpeg = try ScanImage.convert(Fixture.sample(width: 600, height: 600), settings: settings)
         XCTAssertThrowsError(
             try output.write {
-                let corrupt = Fixture.multipart(sample.prefix(20))
+                let corrupt = Fixture.multipart(jpeg.prefix(jpeg.count / 2))
                 let (response, parts) = try WSOperation.retrieve.response(corrupt)
                 let bytes = try XCTUnwrap(parts?.resolve(response))
                 return try ScanImage.convert(bytes, settings: settings)
