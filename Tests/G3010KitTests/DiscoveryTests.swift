@@ -65,6 +65,34 @@ final class DiscoveryTests: XCTestCase {
         XCTAssertThrowsError(try Options(["--uuid", raw + "0"], values: ["--uuid"]).serviceID)
     }
 
+    func testFirstEntryOfATXTKeyCountsAsItDoesForCUPS() throws {
+        func device(_ items: [String]) throws -> Printer {
+            let record = items.reduce(into: Data()) {
+                $0.append(UInt8($1.utf8.count))
+                $0.append(contentsOf: $1.utf8)
+            }
+            return try Bonjour.device(target: "pixma.local.", port: 515, txt: record)
+        }
+        let (first, second) = (UUID(), UUID())
+        // CUPS resolves a queue by the first UUID and the first remote queue
+        // of the record, whatever the case of the key.
+        let printer = try device(["UUID=\(first)", "rp=auto", "uuid=\(second)", "RP=other", "Uuid=x"])
+        XCTAssertEqual(printer.uuid, first)
+        XCTAssertTrue(printer.resolves(printer.printURI))
+        XCTAssertEqual(try device(["rp=", "rp=other", "uuid=\(second)", "UUID=\(first)"]).uuid, second)
+        // A later entry does not make up for the first one.
+        XCTAssertThrowsError(try device(["uuid=x", "UUID=\(first)"]))
+        XCTAssertThrowsError(try device(["rp=other", "rp=auto", "UUID=\(first)"]))
+        // A key without a value is an entry as well. CUPS finds no UUID and
+        // no queue after it, and resolves the URI without either.
+        let bare = try device(["UUID", "uuid=\(first)", "rp", "rp=other"])
+        XCTAssertNil(bare.id)
+        XCTAssertEqual(bare.printURI, "lpd://pixma.local/auto")
+        // The key ends with the first "=" byte, also before a combining mark.
+        XCTAssertThrowsError(try device(["uuid=\u{338}\(first)"]))
+        XCTAssertEqual(try device(["uuid\u{338}=x", "UUID=\(first)"]).uuid, first)
+    }
+
     func testRejectUnexpectedService() throws {
         for record in [Data([5, 6]), Data("\u{6}UUID=x".utf8), Data("\u{5}rp=no".utf8)] {
             XCTAssertThrowsError(try Bonjour.device(target: "pixma.local.", port: 515, txt: record))

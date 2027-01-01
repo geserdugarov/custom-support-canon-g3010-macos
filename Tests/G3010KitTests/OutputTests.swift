@@ -99,9 +99,11 @@ extension ScanFixtures {
     /// An uncompressed TIFF as a scanner writes it: the directory, its longer
     /// values, then the image. `rows` are the rows that the one strip holds,
     /// with a byte count to match. A `tile` is a square of that many pixels.
-    /// `planes` puts each of the three samples in a strip of its own.
+    /// `planes` puts each of the three samples in a strip of its own. `edit`
+    /// changes the entries of the directory before they are laid out.
     static func tiff(
-        width: Int, height: Int, littleEndian: Bool, rows: Int? = nil, tile: Int? = nil, planes: Bool = false
+        width: Int, height: Int, littleEndian: Bool, rows: Int? = nil, tile: Int? = nil, planes: Bool = false,
+        edit: (inout [(tag: Int, type: Int, values: [Int])]) -> Void = { _ in }
     ) -> Data {
         func bytes(_ value: Int, _ count: Int) -> [UInt8] {
             let big = (0..<count).map { UInt8(value >> (8 * (count - 1 - $0)) & 0xFF) }
@@ -129,6 +131,7 @@ extension ScanFixtures {
         } else {
             entries += [(273, 4, pieces), (278, 3, [height]), (279, 4, pieces)]
         }
+        edit(&entries)
         entries.sort { $0.tag < $1.tag }
         func size(_ entry: (tag: Int, type: Int, values: [Int])) -> Int {
             entry.type == 5 ? 8 : (entry.type == 3 ? 2 : 4) * entry.values.count
@@ -179,7 +182,7 @@ extension ScanFixtures {
         let directory = number(4, 4)
         let entry = try XCTUnwrap(
             (0..<number(directory, 2)).map { directory + 2 + 12 * $0 }.first { number($0, 2) == tag })
-        let width = number(entry + 2, 2) == 3 ? 2 : 4
+        let width = [1: 1, 2: 1, 3: 2, 6: 1, 7: 1][number(entry + 2, 2)] ?? 4
         let values = number(entry + 4, 4)
         let start = values * width > 4 ? number(entry + 8, 4) : entry + 8
         let before = (0..<values).map { number(start + width * $0, width) }
@@ -484,6 +487,110 @@ final class OutputTests: XCTestCase {
         XCTAssertThrowsError(try ScanImage.convert(sample.prefix(20), settings: ScanSettings()))
     }
 
+    func testEveryOutputHasTheAdvertisedEightBitSamples() throws {
+        let gray = CGColorSpaceCreateDeviceGray()
+        let color = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let table = try XCTUnwrap(
+            CGColorSpace(indexedBaseSpace: color, last: 0, colorTable: [0xC0, 0x40, 0x80]))
+        /// A raster of 300 × 150 pixels that repeats the bytes of one, in a
+        /// file that stores its samples as they are.
+        func reply(
+            _ pixel: [UInt8], bits: Int, _ space: CGColorSpace, alpha: CGImageAlphaInfo = .none,
+            as type: UTType = .png
+        ) throws -> Data {
+            let bytes = Data((0..<(300 * 150)).flatMap { _ in pixel })
+            let image = try XCTUnwrap(
+                CGImage(
+                    width: 300, height: 150, bitsPerComponent: bits, bitsPerPixel: 8 * pixel.count,
+                    bytesPerRow: 300 * pixel.count, space: space,
+                    bitmapInfo: CGBitmapInfo(rawValue: alpha.rawValue),
+                    provider: try XCTUnwrap(CGDataProvider(data: bytes as CFData)), decode: nil,
+                    shouldInterpolate: false, intent: .defaultIntent))
+            let output = NSMutableData()
+            let target = try XCTUnwrap(
+                CGImageDestinationCreateWithData(output, type.identifier as CFString, 1, nil))
+            CGImageDestinationAddImage(target, image, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(target))
+            return output as Data
+        }
+        func decoded(_ file: Data) throws -> CGImage {
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(file as CFData, nil))
+            return try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        }
+        /// The samples of the first pixel, as the raster holds them.
+        func first(_ image: CGImage) throws -> [UInt8] {
+            let samples = image.colorSpace?.model == .monochrome ? 1 : 4
+            let info: CGImageAlphaInfo = samples == 1 ? .none : .noneSkipLast
+            let canvas = try XCTUnwrap(
+                CGContext(
+                    data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                    bytesPerRow: image.width * samples, space: try XCTUnwrap(image.colorSpace),
+                    bitmapInfo: info.rawValue))
+            canvas.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            let pixels = try XCTUnwrap(canvas.data).assumingMemoryBound(to: UInt8.self)
+            return (0..<(samples == 1 ? 1 : 3)).map { pixels[$0] }
+        }
+        // Sixteen bits for each sample, colors from a table, and pixels that
+        // are transparent. The last are blank paper. Each comes with the mode
+        // that it has the channels for, and its first pixel in eight bits.
+        let deep: [UInt8] = [0xC0, 0xC0, 0x40, 0x40, 0x80, 0x80]
+        let replies: [(name: String, file: Data, mode: ScanColor, pixel: [UInt8])] = [
+            ("gray 16 png", try reply([0x80, 0x80], bits: 16, gray), .gray, [0x80]),
+            ("gray 16 tiff", try reply([0x80, 0x80], bits: 16, gray, as: .tiff), .gray, [0x80]),
+            ("color 16 png", try reply(deep, bits: 16, color), .color, [0xC0, 0x40, 0x80]),
+            ("color 16 tiff", try reply(deep, bits: 16, color, as: .tiff), .color, [0xC0, 0x40, 0x80]),
+            ("table", try reply([0], bits: 8, table), .color, [0xC0, 0x40, 0x80]),
+            (
+                "clear color", try reply([0xC0, 0x40, 0x80, 0], bits: 8, color, alpha: .last), .color,
+                [255, 255, 255]
+            ),
+            ("clear gray", try reply([0x80, 0], bits: 8, gray, alpha: .last), .gray, [255]),
+        ]
+        let opaque: [CGImageAlphaInfo] = [.none, .noneSkipLast, .noneSkipFirst]
+        for (name, file, same, pixel) in replies {
+            // Image I/O decodes the reply with the samples that it was made of.
+            let source = try decoded(file)
+            XCTAssertFalse(
+                source.bitsPerComponent == 8 && source.colorSpace?.model != .indexed
+                    && opaque.contains(source.alphaInfo), name)
+            for mode in same == .gray ? [ScanColor.gray] : ScanColor.allCases {
+                let samples = mode == .gray ? 1 : 3
+                for format in ScanFormat.allCases {
+                    let note = "\(name) \(mode) \(format)"
+                    let settings = try ScanFixtures.settings(color: mode, format: format)
+                    let page = try ScanImage.convert(file, settings: settings)
+                    if format == .pdf { continue }
+                    let raster = try decoded(page)
+                    XCTAssertEqual(raster.bitsPerComponent, 8, note)
+                    XCTAssertEqual(raster.colorSpace?.model, mode == .gray ? .monochrome : .rgb, note)
+                    XCTAssertTrue(opaque.contains(raster.alphaInfo), note)
+                    switch format {
+                    case .png:
+                        // The header of a PNG ends with its depth and color type.
+                        XCTAssertEqual([page[24], page[25]], [8, mode == .gray ? 0 : 2], note)
+                        if mode == same {
+                            for (value, expected) in zip(try first(raster), pixel) {
+                                XCTAssertEqual(Int(value), Int(expected), accuracy: 1, note)
+                            }
+                        }
+                    case .tiff:
+                        XCTAssertEqual(
+                            try ScanFixtures.tiff(page, tag: 258).values, Array(repeating: 8, count: samples),
+                            note)
+                        XCTAssertEqual(try ScanFixtures.tiff(page, tag: 277).values, [samples], note)
+                    default: break
+                    }
+                }
+            }
+        }
+        // A JPEG of eight bits is still passed on as it came, in either mode.
+        for mode in ScanColor.allCases {
+            let settings = try ScanFixtures.settings(color: mode)
+            let jpeg = try ScanImage.convert(ScanFixtures.sample(), settings: settings)
+            XCTAssertEqual(try ScanImage.convert(jpeg, settings: settings), jpeg, "\(mode)")
+        }
+    }
+
     func testTruncatedJPEGIsRejectedBeforePassThroughOrConversion() throws {
         let settings = try ScanFixtures.square
         let jpeg = try ScanImage.convert(ScanFixtures.sample(width: 600, height: 600), settings: settings)
@@ -730,12 +837,112 @@ final class OutputTests: XCTestCase {
         try assertConversion(false, of: ScanFixtures.tiff(tiff, tag: 278, set: [0: rows[0] + 1]).file)
         try assertConversion(false, of: ScanFixtures.tiff(tiff, tag: 257, set: [0: 301]).file)
         try assertConversion(false, of: ScanFixtures.tiff(tiff, tag: 256, set: [0: 301]).file)
-        // Compressed strips are as long as their directory says.
-        let packed = [kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: 5]]
-        let lzw = try ScanFixtures.encoded(ScanFixtures.noise(width: 300, height: 300), as: .tiff, packed)
-        XCTAssertEqual(try ScanFixtures.tiff(lzw, tag: 259).values, [5])
-        try assertConversion(true, of: lzw)
-        try assertConversion(false, of: lzw.dropLast())
+        // No ticket asks for LZW or PackBits, whose rows nothing here counts.
+        // Image I/O reads both, and a strip that lost rows as black.
+        for scheme in [5, 32773] {
+            let packed = [kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: scheme]]
+            let file = try ScanFixtures.encoded(
+                ScanFixtures.noise(width: 300, height: 300), as: .tiff, packed)
+            XCTAssertEqual(try ScanFixtures.tiff(file, tag: 259).values, [scheme])
+            try assertConversion(false, of: file, 300, 300, "\(scheme)")
+        }
+    }
+
+    func testDamagedSampleCountOfATIFFSizesNothing() throws {
+        for littleEndian in [true, false] {
+            // One depth stands for every sample, of which the file claims
+            // four billion. A list of that size would take all memory.
+            let damaged = ScanFixtures.tiff(width: 300, height: 300, littleEndian: littleEndian) { entries in
+                entries = entries.map { entry in
+                    switch entry.tag {
+                    case 258: (258, 3, [8])
+                    case 277: (277, 4, [4_000_000_000])
+                    default: entry
+                    }
+                }
+            }
+            XCTAssertFalse(RasterFile.isWhole(damaged, as: .tiff))
+            // Sixteen samples are the most that a pixel has here. The strip
+            // of 2700 bytes holds five rows of them.
+            for (samples, whole) in [(16, true), (17, false), (0, false)] {
+                let file = ScanFixtures.tiff(width: 30, height: 30, littleEndian: littleEndian) { entries in
+                    entries = entries.map { entry in
+                        switch entry.tag {
+                        case 257, 278: (entry.tag, 3, [5])
+                        case 258: (258, 3, [8])
+                        case 277: (277, 3, [samples])
+                        default: entry
+                        }
+                    }
+                }
+                XCTAssertEqual(RasterFile.isWhole(file, as: .tiff), whole, "\(samples)")
+            }
+        }
+    }
+
+    func testJPEGStripsOfATIFFAreFollowedThroughTheirRows() throws {
+        // Image I/O writes 900 rows as seven strips. Each is a JPEG of its
+        // own rows, with the tables that all of them share in the directory.
+        let packed = [kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: 7]]
+        let noise = try ScanFixtures.noise(width: 300, height: 900)
+        let tiff = try ScanFixtures.encoded(noise, as: .tiff, packed)
+        try XCTSkipUnless(
+            try ScanFixtures.tiff(tiff, tag: 259).values == [7], "Image I/O wrote no JPEG strips here.")
+        let (offsets, _) = try ScanFixtures.tiff(tiff, tag: 273)
+        let (lengths, _) = try ScanFixtures.tiff(tiff, tag: 279)
+        let (rows, _) = try ScanFixtures.tiff(tiff, tag: 278)
+        let (tables, _) = try ScanFixtures.tiff(tiff, tag: 347)
+        let last = offsets.count - 1
+        XCTAssertGreaterThan(last, 1)
+        // The last strip holds the rows that are left, fewer than the others.
+        XCTAssertTrue((1..<rows[0]).contains(900 - rows[0] * last))
+        try assertConversion(true, of: tiff, 300, 900)
+
+        // A directory that lists every strip but the last. Image I/O decodes
+        // the rows of the missing one as black, in a page it calls complete.
+        var listed = try ScanFixtures.tiff(tiff, tag: 273, count: last).file
+        for tag in [273, 279] {
+            try assertConversion(
+                false, of: ScanFixtures.tiff(tiff, tag: tag, count: last).file, 300, 900, "\(tag)")
+        }
+        listed = try ScanFixtures.tiff(listed, tag: 279, count: last).file
+        try assertConversion(false, of: listed, 300, 900, "six of seven strips")
+        // A strip without data, and one that lost its end.
+        for (index, length) in [(0, 0), (last, 0), (1, lengths[1] - 1), (2, lengths[2] / 2), (last, 2)] {
+            let short = try ScanFixtures.tiff(tiff, tag: 279, set: [index: length]).file
+            try assertConversion(false, of: short, 300, 900, "\(index) \(length)")
+        }
+        /// The file with the JPEG of one strip in the place of another.
+        func moved(_ from: Int, to: Int) throws -> Data {
+            let file = try ScanFixtures.tiff(tiff, tag: 273, set: [to: offsets[from]]).file
+            return try ScanFixtures.tiff(file, tag: 279, set: [to: lengths[from]]).file
+        }
+        // A whole JPEG of fewer rows than its strip stands for leaves the
+        // rest of them black.
+        try assertConversion(true, of: moved(1, to: 0), 300, 900, "same rows")
+        try assertConversion(false, of: moved(last, to: 0), 300, 900, "fewer rows")
+        // The last strip may be as tall as the others, which some writers
+        // make it. Image I/O reads the rows it needs.
+        try assertConversion(true, of: moved(0, to: last), 300, 900, "tall last strip")
+        // The strips need the shared tables to their end.
+        XCTAssertGreaterThan(tables.count, 4)
+        try assertConversion(
+            false, of: ScanFixtures.tiff(tiff, tag: 347, count: tables.count - 1).file, 300, 900, "tables")
+        // The rows have another width or length than the strips were made for.
+        try assertConversion(false, of: ScanFixtures.tiff(tiff, tag: 256, set: [0: 299]).file, 299, 900)
+        try assertConversion(
+            false, of: ScanFixtures.tiff(tiff, tag: 278, set: [0: rows[0] + 8]).file, 300, 900)
+
+        // One sample for each pixel, as a gray scan has.
+        let gray = try ScanFixtures.settings(300, 900, color: .gray, format: .png)
+        let single = try ScanFixtures.encoded(ScanImage.convert(noise, settings: gray), as: .tiff, packed)
+        XCTAssertEqual(try ScanFixtures.tiff(single, tag: 259).values, [7])
+        XCTAssertEqual(try ScanFixtures.tiff(single, tag: 277).values, [1])
+        XCTAssertNoThrow(try ScanImage.convert(single, settings: gray))
+        let count = try ScanFixtures.tiff(single, tag: 273).values.count
+        var fewer = try ScanFixtures.tiff(single, tag: 273, count: count - 1).file
+        fewer = try ScanFixtures.tiff(fewer, tag: 279, count: count - 1).file
+        XCTAssertThrowsError(try ScanImage.convert(fewer, settings: gray))
     }
 
     func testOversizedReplyThatStatesAnotherDensityIsNotWholeMedia() throws {

@@ -43,6 +43,24 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(try crop.wsd(on: bed), mils(x: 3, y: 100, 34, 500))
         XCTAssertThrowsError(try crop.wsd(on: Platen(width: 8500, height: 11680, minWidth: 100)))
         XCTAssertThrowsError(try ScanRegion(x: 2550, width: 1, height: 1).wsd(on: bed))
+        // The glass ends in the middle of a pixel at 150 dpi. A scan at that
+        // resolution takes the pixel whole, as far as the scanner's bed goes.
+        let wide = Platen(width: 8600, height: 11700)
+        XCTAssertEqual(try Paper.full.region.wsd(on: wide, dpi: 150), mils(8507, 11693))
+        XCTAssertEqual(
+            try Paper.full.region.wsd(on: Platen(width: 8504, height: 11693), dpi: 150).width, 8504)
+        XCTAssertEqual(try Paper.full.region.wsd(on: bed, dpi: 150), mils(8500, 11680))
+        XCTAssertEqual(
+            try ScanRegion(x: 100, width: 2451, height: 3508).wsd(on: wide, dpi: 150),
+            mils(x: 333, 8174, 11693))
+        // At the other resolutions it ends with a pixel, and so do the edges
+        // of any other selection.
+        for dpi in [300, 600] {
+            XCTAssertEqual(try Paper.full.region.wsd(on: wide, dpi: dpi), mils(8503, 11693))
+        }
+        XCTAssertEqual(try Paper.full.region.wsd(on: wide), mils(8503, 11693))
+        XCTAssertEqual(try ScanRegion(width: 2549, height: 3507).wsd(on: wide, dpi: 150), mils(8497, 11690))
+        XCTAssertEqual(try Paper.a4.region.wsd(on: wide, dpi: 150), mils(8267, 11693))
         XCTAssertThrowsError(try ScanSettings(region: ScanRegion(x: Int.max, width: 1, height: 5)))
         XCTAssertThrowsError(try ScanSettings(region: ScanRegion(width: -1, height: 0)))
         XCTAssertThrowsError(try ScanSettings(dpi: 1200))

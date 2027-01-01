@@ -66,15 +66,13 @@ struct ScanImage {
         let stated = [kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight].compactMap {
             (properties[$0] as? NSNumber)?.doubleValue
         }
-        let selected = try selection(in: image, density: stated)
-        let gray = settings.color == .gray && selected.colorSpace?.model != .monochrome
-        let page = try gray ? grayscale(selected) : selected
+        let page = try samples(of: selection(in: image, density: stated))
         let dpi = settings.dpi
         if settings.format == .pdf { return try pdf(page) }
         // Avoid a second lossy pass when a complete JPEG already carries
-        // the requested pixel density.
-        if settings.format == .jpeg, kind == .jpeg, !gray,
-            page.width == width, page.height == height,
+        // the requested pixel density. It is the page as it was decoded,
+        // neither cropped nor drawn again.
+        if settings.format == .jpeg, kind == .jpeg, page === image,
             properties[kCGImagePropertyDPIWidth] as? Int == dpi,
             properties[kCGImagePropertyDPIHeight] as? Int == dpi
         {
@@ -166,15 +164,36 @@ struct ScanImage {
         return result
     }
 
-    private func grayscale(_ image: CGImage) throws -> CGImage {
-        let failure = Problem("Cannot convert the scan to grayscale.")
+    /// The client was told what a sample of the page is: eight bits of gray,
+    /// or of red, green and blue each, and nothing besides. A raster that is
+    /// deeper, that looks its colors up in a table or that is transparent in
+    /// places would reach some output formats as it is, so it is drawn as
+    /// those samples. One that holds them already is kept.
+    private func samples(of image: CGImage) throws -> CGImage {
+        let gray = settings.color == .gray
+        let model: CGColorSpaceModel = gray ? .monochrome : .rgb
+        let opaque: [CGImageAlphaInfo] = [.none, .noneSkipLast, .noneSkipFirst]
+        if image.colorSpace?.model == model, image.bitsPerComponent == 8, opaque.contains(image.alphaInfo) {
+            return image
+        }
+        let failure = Problem("Cannot convert the scan to \(gray ? "grayscale" : "8-bit color").")
+        // Samples that only get another depth stay in their own color space.
+        // The colors of a table are those of the space under it.
+        let own = image.colorSpace.map { $0.baseColorSpace ?? $0 }.flatMap {
+            $0.model == model && $0.supportsOutput ? $0 : nil
+        }
+        let space = own ?? (gray ? CGColorSpaceCreateDeviceGray() : CGColorSpaceCreateDeviceRGB())
+        let alpha: CGImageAlphaInfo = gray ? .none : .noneSkipLast
         guard
             let context = CGContext(
                 data: nil, width: image.width, height: image.height,
-                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
-                bitmapInfo: CGImageAlphaInfo.none.rawValue)
+                bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: alpha.rawValue)
         else { throw failure }
-        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        // Where the raster is transparent, the page is blank paper.
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(bounds)
+        context.draw(image, in: bounds)
         guard let result = context.makeImage() else { throw failure }
         return result
     }

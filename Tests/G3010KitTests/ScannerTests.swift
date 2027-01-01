@@ -85,12 +85,34 @@ final class ScannerTests: XCTestCase {
 
     func testLastPixelOfTheBedAt150DpiReachesThePageFromTheTicket() throws {
         // Image Capture rounds the bed's 1275.5 pixels at 150 dpi to 1276.
-        let settings = try ESCL.settings(
+        let format =
+            "<scan:XResolution>150</scan:XResolution><pwg:DocumentFormat>image/png</pwg:DocumentFormat>"
+        let pixels = try ESCL.settings(
             Fixture.ticket(
                 """
-                <scan:XResolution>150</scan:XResolution><pwg:DocumentFormat>image/png</pwg:DocumentFormat>
+                \(format)
                 <pwg:ScanRegion><pwg:Width>1276</pwg:Width><pwg:Height>1754</pwg:Height></pwg:ScanRegion>
                 """))
+        // The same bed as a ticket names it in units of 1/300 inch or leaves
+        // it out, and as the full glass of the app and the command.
+        let units = try ESCL.settings(
+            Fixture.ticket(
+                """
+                \(format)
+                <pwg:ScanRegion>
+                  <pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>
+                  <pwg:Width>2551</pwg:Width><pwg:Height>3508</pwg:Height>
+                </pwg:ScanRegion>
+                """))
+        let whole = try ESCL.settings(Fixture.ticket(format))
+        let preset = try ScanCommand(["--resolution", "150", "--paper", "full", "--format", "png"]).settings
+        XCTAssertEqual(pixels.region, ScanRegion(width: 1276, height: 1754, unitsPerInch: 150))
+        XCTAssertEqual(
+            [units.region, whole.region, preset.region], Array(repeating: Paper.full.region, count: 3))
+        for settings in [pixels, units, whole, preset] { try assertLastPixelOfTheBed(settings) }
+    }
+
+    private func assertLastPixelOfTheBed(_ settings: ScanSettings) throws {
         // The scanner returns every pixel that the region of its ticket touches.
         device.retrieve = { Fixture.multipart(try Fixture.sample(width: 1276, height: 1754)) }
         // The far edge of that pixel is 8507 mils from the origin. A bed of
@@ -105,7 +127,7 @@ final class ScannerTests: XCTestCase {
                 image.regionInMils, ScanRegion(width: min(bed, 8507), height: 11693, unitsPerInch: 1000))
             let source = try XCTUnwrap(CGImageSourceCreateWithData(try image.convert() as CFData, nil))
             let page = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
-            XCTAssertEqual([page.width, page.height], [width, 1754], "\(bed)")
+            XCTAssertEqual([page.width, page.height], [width, 1754], "\(bed) \(settings.region)")
         }
     }
 

@@ -112,9 +112,12 @@ enum RasterFile {
     }
 
     /// A TIFF directory names where its longer values and the strips or tiles
-    /// of the image are. All of them have to lie within the file. Rows that
-    /// are not compressed have a known size, which each strip or tile has to
-    /// hold. Compressed ones are as long as the directory says.
+    /// of the image are. All of them have to lie within the file, and there
+    /// have to be as many as the image has. Rows that are not compressed have
+    /// a known size, which each strip or tile has to hold. A strip or tile of
+    /// JPEG data is a JPEG of its own and is followed like one, through every
+    /// block of its rows. No ticket asks for another compression, and nothing
+    /// here tells how many rows such data holds, so none is accepted.
     private static func tiff(_ file: UnsafeRawBufferPointer) -> Bool {
         guard file.count >= 8, file[0] == file[1], file[0] == 0x49 || file[0] == 0x4D else { return false }
         let order = file[0] == 0x49 ? [3, 2, 1, 0] : [0, 1, 2, 3]
@@ -136,6 +139,9 @@ enum RasterFile {
             tiles.offsets, tiles.lengths, tiles.width, tiles.rows,
         ]
         var lists: [Int: [Int]] = [:]
+        // A JPEG without a frame, whose tables the strips or tiles share.
+        let jpegTables = 347
+        var tables: UnsafeRawBufferPointer?
         for entry in (0..<count).map({ directory + 2 + 12 * $0 }) {
             guard let tag = number(entry, bytes: 2), let type = number(entry + 2, bytes: 2),
                 let values = number(entry + 4)
@@ -147,6 +153,10 @@ enum RasterFile {
                 guard let pointer = number(start), values * size <= file.count - pointer else { return false }
                 start = pointer
             }
+            if tag == jpegTables {
+                guard type == 7 else { return false }
+                tables = UnsafeRawBufferPointer(rebasing: file[start..<(start + values)])
+            }
             guard layout.contains(tag) else { continue }
             guard type == 3 || type == 4 else { return false }
             lists[tag] = (0..<values).compactMap { number(start + size * $0, bytes: size) }
@@ -157,13 +167,14 @@ enum RasterFile {
             !offsets.isEmpty, offsets.count == lengths.count,
             zip(offsets, lengths).allSatisfy({ $0 <= file.count - $1 })
         else { return false }
-        guard lists[compression]?.first ?? 1 == 1 else { return true }
 
+        // The number of samples is checked before anything gets that size.
         let channels = lists[samples]?.first ?? 1
+        guard (1...16).contains(channels) else { return false }
         var depths = lists[bits] ?? [1]
         if depths.count == 1 { depths = Array(repeating: depths[0], count: channels) }
         guard let columns = lists[width]?.first, let lines = lists[height]?.first,
-            side.contains(columns), side.contains(lines), (1...16).contains(channels),
+            side.contains(columns), side.contains(lines),
             depths.count == channels, depths.allSatisfy((1...64).contains)
         else { return false }
         // Separate planes hold one sample of each pixel, and each has its own
@@ -176,11 +187,33 @@ enum RasterFile {
         guard side.contains(across), side.contains(down) else { return false }
         let pieces = (tiled ? (columns + across - 1) / across : 1) * ((lines + down - 1) / down)
         guard lengths.count >= planes.count * pieces else { return false }
-        return planes.enumerated().allSatisfy { plane, depth in
-            (0..<pieces).allSatisfy { piece in
-                let rows = tiled ? down : min(down, lines - piece * down)
-                return lengths[plane * pieces + piece] >= rows * ((across * depth + 7) / 8)
+        func rows(_ piece: Int) -> Int { tiled ? down : min(down, lines - piece * down) }
+        switch lists[compression]?.first ?? 1 {
+        case 1:
+            return planes.enumerated().allSatisfy { plane, depth in
+                (0..<pieces).allSatisfy { piece in
+                    lengths[plane * pieces + piece] >= rows(piece) * ((across * depth + 7) / 8)
+                }
             }
+        case 7:
+            // The JPEG of a strip or tile has its size and all of its samples.
+            // One that is complete with fewer rows still leaves rows missing.
+            // A plane for each sample is not read here.
+            guard planes.count == 1 else { return false }
+            var shared = JPEGCodes()
+            if let tables, shared.follow(tables) != .tables { return false }
+            return (0..<pieces).allSatisfy { piece in
+                let data = file[offsets[piece]..<(offsets[piece] + lengths[piece])]
+                // Tables that one JPEG defines for itself are not the next one's.
+                var codes = shared
+                guard case .image(across, let tall, channels) = codes.follow(.init(rebasing: data)) else {
+                    return false
+                }
+                // Some writers make the last strip as tall as the others. Its
+                // rows are all there, and Image I/O reads the ones it needs.
+                return tall == rows(piece) || (!tiled && piece == pieces - 1 && tall > rows(piece))
+            }
+        default: return false
         }
     }
 }

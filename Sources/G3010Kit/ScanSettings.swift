@@ -63,14 +63,25 @@ struct ScanRegion: Equatable, Sendable {
     static func unscanned(of length: Int, unitsPerInch: Int) -> Int { min(unitsPerInch / 4, length / 8) }
 
     /// WS-Scan uses thousandths of an inch. Round the edges once and clip
-    /// nominal A4/Letter sizes to the device's actual imageable area.
-    func wsd(on bed: Platen) throws -> ScanRegion {
+    /// nominal A4/Letter sizes to the device's actual imageable area. A scan
+    /// at `dpi` has the pixel in which the nominal bed ends. A selection that
+    /// reaches the end of the bed takes that pixel whole, whatever its units
+    /// are, and the scanner's own bed decides whether it is there. Without
+    /// `dpi` the units of the region are the pixels.
+    func wsd(on bed: Platen, dpi: Int? = nil) throws -> ScanRegion {
         try validate()
-        func mils(_ n: Int) -> Int { (n * 1000 + unitsPerInch / 2) / unitsPerInch }
-        let left = mils(x)
-        let top = mils(y)
-        let w = min(mils(x + width), bed.width) - left
-        let h = min(mils(y + height), bed.height) - top
+        func mils(_ n: Int, per units: Int) -> Int { (n * 1000 + units / 2) / units }
+        let pixels = dpi ?? unitsPerInch
+        let (glass, last) = (Self.bed(unitsPerInch: unitsPerInch), Self.bed(unitsPerInch: pixels))
+        func far(_ edge: Int, glass: Int, last: Int) -> Int {
+            edge == glass ? mils(last, per: pixels) : mils(edge, per: unitsPerInch)
+        }
+        let left = mils(x, per: unitsPerInch)
+        let top = mils(y, per: unitsPerInch)
+        let right = far(x + width, glass: glass.width, last: last.width)
+        let bottom = far(y + height, glass: glass.height, last: last.height)
+        let w = min(right, bed.width) - left
+        let h = min(bottom, bed.height) - top
         // Clipping takes no more of the selection than an unscanned strip
         // would, so most of a region near the edge cannot go missing.
         func kept(_ clipped: Int, of length: Int) -> Bool {
@@ -78,7 +89,7 @@ struct ScanRegion: Equatable, Sendable {
         }
         // The platen minimum is the smallest document. That is the input
         // media, which reaches the far edges of the selection.
-        guard kept(w, of: mils(x + width) - left), kept(h, of: mils(y + height) - top),
+        guard kept(w, of: right - left), kept(h, of: bottom - top),
             left + w >= bed.minWidth, top + h >= bed.minHeight
         else {
             throw Problem("The selected area is too small or outside the scanner's usable bed.")

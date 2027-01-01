@@ -247,7 +247,7 @@ struct ScannerProfile: Equatable {
         guard resolutions.contains(settings.dpi), colors.contains(settings.color) else {
             throw Problem("The scanner does not offer the requested resolution or color mode.")
         }
-        let r = try settings.region.wsd(on: platen)
+        let r = try settings.region.wsd(on: platen, dpi: settings.dpi)
         // WS-Scan requires the input media to cover the far edges of a
         // nonzero crop, even though only the selected rectangle is returned.
         let lossless = formats.first { $0 == "png" || $0 == "tiff-single-uncompressed" }

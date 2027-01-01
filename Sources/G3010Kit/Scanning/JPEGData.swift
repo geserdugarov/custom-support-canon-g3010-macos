@@ -8,75 +8,95 @@ import Foundation
 /// writes as the page passes. Any other kind of frame is not accepted.
 extension RasterFile {
     static func jpeg(_ file: UnsafeRawBufferPointer) -> Bool {
+        var codes = JPEGCodes()
+        if case .image = codes.follow(file) { return true }
+        return false
+    }
+}
+
+/// What a JPEG holds from its first marker to its last: an image of one
+/// frame, or only tables for the images that come after it.
+enum JPEGContent: Equatable {
+    case image(width: Int, height: Int, components: Int)
+    case tables
+}
+
+/// Four Huffman tables for the first coefficient of a block and four for the
+/// others. Each has an entry for every 16 bits that can come next: the
+/// length of the code they start with and its value, or 0 for no code. The
+/// tables outlast the JPEG that defines them, as the strips of a TIFF need.
+struct JPEGCodes {
+    private var entries = [UInt16](repeating: 0, count: 8 << 16)
+
+    /// Go through one JPEG, which has to end with the last byte of `file`.
+    mutating func follow(_ file: UnsafeRawBufferPointer) -> JPEGContent? {
         let bytes = file.bindMemory(to: UInt8.self)
         guard let start = bytes.baseAddress, bytes.count >= 4, start[0] == 0xFF, start[1] == 0xD8 else {
-            return false
+            return nil
         }
         var data = JPEGReader(bytes: start, count: bytes.count, position: 2)
         var frame: JPEGFrame?
         var interval = 0
-        // Four tables for the first coefficient of a block and four for the
-        // others. Each has an entry for every 16 bits that can come next: the
-        // length of the code they start with and its value, or 0 for no code.
-        var codes = [UInt16](repeating: 0, count: 8 << 16)
-        return codes.withUnsafeMutableBufferPointer { codes in
-            guard let tables = codes.baseAddress else { return false }
-            while let marker = data.marker() {
-                switch marker {
-                case 0xD9:
-                    return data.position == bytes.count && frame?.isComplete == true
-                case 0xC0, 0xC1:
-                    guard frame == nil, let segment = data.segment(), let parsed = JPEGFrame(segment) else {
-                        return false
-                    }
-                    frame = parsed
-                case 0xC4:
-                    guard let segment = data.segment(), define(segment, in: tables) else { return false }
-                case 0xDD:
-                    guard let segment = data.segment(), segment.count == 2 else { return false }
-                    interval = Int(segment[0]) << 8 | Int(segment[1])
-                case 0xDA:
-                    guard let segment = data.segment(), let scan = frame?.scan(segment),
-                        data.follow(scan, codes: tables, interval: interval)
-                    else { return false }
-                // Progressive, lossless and arithmetic frames, a height that
-                // follows the scan, and markers that stand alone or in a scan.
-                case 0xC2, 0xC3, 0xC5...0xCF, 0xDC, 0xD0...0xD8, 0x01: return false
-                default: guard data.segment() != nil else { return false }
+        while let marker = data.marker() {
+            switch marker {
+            case 0xD9:
+                guard data.position == bytes.count else { return nil }
+                guard let frame else { return .tables }
+                return frame.isComplete ? frame.content : nil
+            case 0xC0, 0xC1:
+                guard frame == nil, let segment = data.segment(), let parsed = JPEGFrame(segment) else {
+                    return nil
                 }
+                frame = parsed
+            case 0xC4:
+                guard let segment = data.segment(), define(segment) else { return nil }
+            case 0xDD:
+                guard let segment = data.segment(), segment.count == 2 else { return nil }
+                interval = Int(segment[0]) << 8 | Int(segment[1])
+            case 0xDA:
+                guard let segment = data.segment(), let scan = frame?.scan(segment) else { return nil }
+                let whole = entries.withUnsafeBufferPointer { codes in
+                    codes.baseAddress.map { data.follow(scan, codes: $0, interval: interval) } ?? false
+                }
+                guard whole else { return nil }
+            // Progressive, lossless and arithmetic frames, a height that
+            // follows the scan, and markers that stand alone or in a scan.
+            case 0xC2, 0xC3, 0xC5...0xCF, 0xDC, 0xD0...0xD8, 0x01: return nil
+            default: guard data.segment() != nil else { return nil }
             }
-            return false
         }
+        return nil
     }
 
     /// Each table of a segment starts with its class and number. The count
     /// of codes of each length from 1 to 16 bits and their values follow.
     /// Codes of one length count up, and the next length goes on from there
     /// with one more bit.
-    private static func define(_ segment: UnsafeBufferPointer<UInt8>, in tables: UnsafeMutablePointer<UInt16>)
-        -> Bool
-    {
-        var at = 0
-        while at < segment.count {
-            let (kind, number) = (Int(segment[at] >> 4), Int(segment[at] & 15))
-            guard kind <= 1, number <= 3, segment.count - at >= 17 else { return false }
-            let table = tables + ((kind * 4 + number) << 16)
-            table.initialize(repeating: 0, count: 1 << 16)
-            var (code, value) = (0, at + 17)
-            for length in 1...16 {
-                for _ in 0..<Int(segment[at + length]) {
-                    guard value < segment.count, code < (1 << length) else { return false }
-                    let entry = UInt16(length << 8) | UInt16(segment[value])
-                    let first = code << (16 - length)
-                    for slot in first..<(first + (1 << (16 - length))) { table[slot] = entry }
-                    code += 1
-                    value += 1
+    private mutating func define(_ segment: UnsafeBufferPointer<UInt8>) -> Bool {
+        entries.withUnsafeMutableBufferPointer { entries in
+            guard let tables = entries.baseAddress else { return false }
+            var at = 0
+            while at < segment.count {
+                let (kind, number) = (Int(segment[at] >> 4), Int(segment[at] & 15))
+                guard kind <= 1, number <= 3, segment.count - at >= 17 else { return false }
+                let table = tables + ((kind * 4 + number) << 16)
+                table.initialize(repeating: 0, count: 1 << 16)
+                var (code, value) = (0, at + 17)
+                for length in 1...16 {
+                    for _ in 0..<Int(segment[at + length]) {
+                        guard value < segment.count, code < (1 << length) else { return false }
+                        let entry = UInt16(length << 8) | UInt16(segment[value])
+                        let first = code << (16 - length)
+                        for slot in first..<(first + (1 << (16 - length))) { table[slot] = entry }
+                        code += 1
+                        value += 1
+                    }
+                    code <<= 1
                 }
-                code <<= 1
+                at = value
             }
-            at = value
+            return true
         }
-        return true
     }
 }
 
@@ -122,6 +142,8 @@ private struct JPEGFrame {
 
     /// A sequential frame holds each component in one scan.
     var isComplete: Bool { components.allSatisfy(\.scanned) }
+
+    var content: JPEGContent { .image(width: width, height: height, components: components.count) }
 
     /// The number of components, then the identifier and the two tables of
     /// each one, and three bytes that a sequential scan leaves at 0, 63 and 0.

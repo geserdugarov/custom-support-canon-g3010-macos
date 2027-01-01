@@ -12,6 +12,11 @@ final class AgentTests: XCTestCase {
     private var ready = true
     /// What `launchctl print` exits with, where the state cannot be read.
     private var queryStatus: Int32??
+    /// How many queries fail once launchctl has stopped the agent.
+    private var unreadableAfterBootout = 0
+    private var bootedOut = false
+    /// What `launchctl bootout` exits with, where it does not stop the agent.
+    private var bootoutStatus: Int32 = 0
     private var operations: [String] = []
 
     override func setUpWithError() throws {
@@ -34,6 +39,10 @@ final class AgentTests: XCTestCase {
                 case "print":
                     XCTAssertTrue(quiet)
                     if let status = self.queryStatus { return status }
+                    if self.bootedOut, self.unreadableAfterBootout > 0 {
+                        self.unreadableAfterBootout -= 1
+                        return 5
+                    }
                     return self.loaded ? 0 : 113
                 case "bootstrap":
                     XCTAssertEqual(args.last, self.files.plist.path)
@@ -41,8 +50,10 @@ final class AgentTests: XCTestCase {
                         self.bootstrapFailures -= 1
                         return 5
                     }
-                    self.loaded = true
-                case "bootout": self.loaded = false
+                    (self.loaded, self.bootedOut) = (true, false)
+                case "bootout":
+                    guard self.bootoutStatus == 0 else { return self.bootoutStatus }
+                    (self.loaded, self.bootedOut) = (false, true)
                 default: XCTFail("Unexpected launchctl operation")
                 }
                 return 0
@@ -270,6 +281,129 @@ final class AgentTests: XCTestCase {
             XCTAssertNoThrow(try self.agent().stop())
             XCTAssertNoThrow(try self.agent().start())
         }
+    }
+
+    func testInterruptWhileTheAgentAnswersStillEndsTheWait() throws {
+        let service = ScanService(uuid: bridge.uuid) { _, _ in throw Problem("Unexpected scan") }
+        // The interrupt arrives during the request that the agent answers,
+        // at once or only after the interrupt was noticed.
+        for delay in [0, 0.3] {
+            let stop = Cancellation()
+            let url = try serve { request in
+                stop.cancel()
+                Thread.sleep(forTimeInterval: delay)
+                return service.handle(request)
+            }
+            let port = UInt16(try XCTUnwrap(url.port))
+            var agent = agent()
+            agent.waitUntilReady = { try Agent.waitForBridge($0, cancel: $1, port: port) }
+            XCTAssertThrowsError(try agent.install(bridge, cancel: stop), "\(delay)") {
+                XCTAssertEqual($0 as? Problem, Problem("Interrupted before AirScan was ready."))
+            }
+            // The agent that answered is taken back like one that never did.
+            XCTAssertTrue(stop.cancelled)
+            XCTAssertFalse(loaded)
+            XCTAssertNil(try files.configuration())
+            XCTAssertThrowsError(try Agent.waitForBridge(bridge.uuid, cancel: stop, port: port))
+            // It is ready for a command that nothing interrupted.
+            XCTAssertNoThrow(try Agent.waitForBridge(bridge.uuid, cancel: Cancellation(), port: port))
+            XCTAssertTrue(Agent.responds(bridge.uuid, port: port))
+        }
+    }
+
+    func testAgentThatABootoutStoppedWithoutConfirmationIsStartedAgain() throws {
+        let agent = agent()
+        try agent.install(bridge)
+        let original = try files.backupBinary()
+        try Data("other version".utf8).write(to: payload)
+        let replacement = Bridge(host: try PrinterHost("new.local"), uuid: UUID())
+        let changes = [{ try agent.install(replacement) }, { _ = try agent.repair() }]
+        for change in changes {
+            // launchctl stops the agent, and its next query fails once.
+            unreadableAfterBootout = 1
+            operations = []
+            XCTAssertThrowsError(try change()) {
+                XCTAssertEqual(
+                    $0 as? Problem,
+                    Problem("Cannot read the AirScan agent's state. launchctl print returned 5."))
+            }
+            XCTAssertEqual(operations, ["print", "print", "bootout", "print", "print", "bootstrap"])
+            XCTAssertTrue(loaded)
+            XCTAssertEqual(try files.configuration(), bridge)
+            XCTAssertEqual(try files.backupBinary(), original)
+        }
+        // While the query keeps failing, nothing tells whether an agent is
+        // loaded. None is started then, and the error says so.
+        for change in changes {
+            unreadableAfterBootout = .max
+            operations = []
+            XCTAssertThrowsError(try change()) {
+                XCTAssertTrue("\($0)".contains("Could not restore the previous agent"), "\($0)")
+            }
+            XCTAssertFalse(operations.contains("bootstrap"))
+            XCTAssertFalse(loaded)
+            XCTAssertEqual(try files.configuration(), bridge)
+            XCTAssertEqual(try files.backupBinary(), original)
+            unreadableAfterBootout = 0
+            try agent.start()
+        }
+        // An agent that launchctl did not stop is still loaded, and is not
+        // started a second time.
+        bootoutStatus = 5
+        for change in changes {
+            operations = []
+            XCTAssertThrowsError(try change()) {
+                XCTAssertEqual($0 as? Problem, Problem("Cannot stop the AirScan agent."))
+            }
+            XCTAssertEqual(operations, ["print", "print", "bootout", "print"])
+            XCTAssertTrue(loaded)
+            XCTAssertEqual(try files.configuration(), bridge)
+            XCTAssertEqual(try files.backupBinary(), original)
+        }
+    }
+
+    func testInterruptDuringStopOrRemovalIsHeldUntilTheAgentIsGone() throws {
+        var agent = agent()
+        try agent.install(bridge)
+        let launch = agent.launch
+        var held: [Bool] = []
+        agent.launch = { args, quiet in
+            if args[0] == "bootout" {
+                // An interrupt that is not held ends the program here, with
+                // launchctl still at work and the lock released. Send one only
+                // where it would not end the tests like that.
+                let ignored = [SIGINT, SIGTERM].allSatisfy { number in
+                    let previous = signal(number, SIG_IGN)
+                    signal(number, previous)
+                    return unsafeBitCast(previous, to: Int.self) == unsafeBitCast(SIG_IGN, to: Int.self)
+                }
+                held.append(ignored)
+                if ignored {
+                    kill(getpid(), SIGINT)
+                    kill(getpid(), SIGTERM)
+                }
+                // The lock is held for as long as launchctl runs.
+                XCTAssertThrowsError(try self.agent().start()) {
+                    XCTAssertTrue("\($0)".contains("Another command"), "\($0)")
+                }
+            }
+            return try launch(args, quiet)
+        }
+        try Bridge.command(["stop"], agent: agent)
+        XCTAssertEqual(held, [true])
+        XCTAssertFalse(loaded)
+        XCTAssertEqual(try files.configuration(), bridge)
+        try agent.start()
+        try Bridge.command(["uninstall"], agent: agent)
+        XCTAssertEqual(held, [true, true])
+        XCTAssertFalse(loaded)
+        XCTAssertNil(try files.configuration())
+        // The signals end the program again afterwards, and the lock is free.
+        for number in [SIGINT, SIGTERM] {
+            let previous = signal(number, SIG_DFL)
+            XCTAssertEqual(unsafeBitCast(previous, to: Int.self), 0)
+        }
+        XCTAssertNoThrow(try self.agent().install(bridge))
     }
 
     func testRepairReadsTheSavedAgentUnderItsLock() throws {

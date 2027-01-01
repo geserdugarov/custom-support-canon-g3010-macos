@@ -54,15 +54,20 @@ enum Bonjour {
         let host = try PrinterHost(target)
         guard !host.isAddress else { throw Problem("Expected a Bonjour hostname.") }
         var data = txt[...]
+        // The first entry of a key is the one that counts, also where it has
+        // no value. RFC 6763 section 6.4 asks for that, and it is how CUPS
+        // reads the record to resolve a queue. A key ends at the first "=" byte.
+        var keys: Set<String> = []
         var values: [String: String] = [:]
         while let count = data.first {
             data = data.dropFirst()
             guard data.count >= Int(count) else { throw Problem("Truncated Bonjour TXT record.") }
-            let item = String(decoding: data.prefix(Int(count)), as: UTF8.self)
+            let item = data.prefix(Int(count))
             data = data.dropFirst(Int(count))
-            if let separator = item.firstIndex(of: "=") {
-                values[item[..<separator].lowercased()] = String(item[item.index(after: separator)...])
-            }
+            let separator = item.firstIndex(of: UInt8(ascii: "="))
+            let key = String(decoding: item[..<(separator ?? item.endIndex)], as: UTF8.self).lowercased()
+            guard keys.insert(key).inserted, let separator else { continue }
+            values[key] = String(decoding: item[item.index(after: separator)...], as: UTF8.self)
         }
         if let queue = values["rp"], !queue.isEmpty && queue != "auto" {
             throw Problem("Expected the auto print queue.")

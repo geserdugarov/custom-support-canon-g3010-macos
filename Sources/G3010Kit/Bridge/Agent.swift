@@ -9,7 +9,7 @@ struct Agent {
     }
     var checkPort: () throws -> Void = { try LoopbackServer.checkAvailable() }
     /// An interrupt that the token records ends the wait with an error.
-    var waitUntilReady: (UUID, Cancellation) throws -> Void = Agent.waitForBridge
+    var waitUntilReady: (UUID, Cancellation) throws -> Void = { try Agent.waitForBridge($0, cancel: $1) }
     var lock = ProcessLock("agent")
     private var domain: String { "gui/\(geteuid())" }
     private var target: String { "\(domain)/\(AgentFiles.label)" }
@@ -40,11 +40,14 @@ struct Agent {
         return try lock.withLock(else: busy, change)
     }
 
-    static func responds(_ uuid: UUID, port: UInt16 = LoopbackServer.defaultPort) -> Bool {
+    /// An interrupt that `cancel` records ends the request.
+    static func responds(
+        _ uuid: UUID, port: UInt16 = LoopbackServer.defaultPort, cancel: Cancellation = Cancellation()
+    ) -> Bool {
         guard
             let url = URL(string: "http://127.0.0.1:\(port)/eSCL/ScannerCapabilities"),
             let response = try? HTTPReceiver(limit: 128 * 1024).load(
-                URLRequest(url: url), timeout: 1, cancel: Cancellation()),
+                URLRequest(url: url), timeout: 1, cancel: cancel),
             response.status == 200, let root = try? Element.parse(response.data),
             root.name == "ScannerCapabilities", root.namespace == ESCL.scan,
             let id = root["UUID"]?.text
@@ -52,11 +55,17 @@ struct Agent {
         return UUID(uuidString: id) == uuid
     }
 
-    static func waitForBridge(_ uuid: UUID, cancel: Cancellation) throws {
+    /// The agent that answers is ready only for a caller that still waits.
+    /// An interrupt can arrive during the request, which takes up to a
+    /// second, and the answer to that request does not make up for it.
+    static func waitForBridge(
+        _ uuid: UUID, cancel: Cancellation, port: UInt16 = LoopbackServer.defaultPort
+    ) throws {
         let deadline = DispatchTime.now() + 12
         while DispatchTime.now() < deadline {
+            let ready = !cancel.cancelled && responds(uuid, port: port, cancel: cancel)
             if cancel.cancelled { throw Problem("Interrupted before AirScan was ready.") }
-            if responds(uuid) { return }
+            if ready { return }
             Thread.sleep(forTimeInterval: 0.25)
         }
         throw Problem("AirScan did not start. Check Login Items and port \(LoopbackServer.defaultPort).")
@@ -116,9 +125,11 @@ struct Agent {
         }
         let payload = try Data(contentsOf: executable)
         if cancel.cancelled { throw Problem("Interrupted. The AirScan agent was not changed.") }
-        if running { try unload() }
         var replacingFiles = false
         do {
+            // launchd can stop the agent and then fail to confirm that it is
+            // gone, so this is taken back like the steps after it.
+            if running { try unload() }
             if cancel.cancelled { throw Problem("Interrupted before the AirScan agent was replaced.") }
             // A foreground bridge for the same printer can answer the UUID
             // probe. Check for a conflicting listener after bootout.
@@ -134,7 +145,9 @@ struct Agent {
                     try unload()
                     try files.restore(previous, executable: backup)
                 }
-                if running { try bootstrap() }
+                // The previous agent is started where launchd holds none. One
+                // that could not be stopped is still loaded, with its files.
+                if running, try !loaded() { try bootstrap() }
             } catch {
                 throw Problem(
                     "Install failed (\(original)). Could not restore the previous agent (\(error)).")
