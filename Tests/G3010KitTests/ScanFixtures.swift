@@ -40,33 +40,44 @@ enum ScanFixtures {
             "<\(tag) xmlns=\"http://schemas.microsoft.com/windows/2006/08/wdp/scan\">\(body)</\(tag)>")
     }
 
+    /// The header of a part with the given Content-ID, or without one.
+    private static func part(_ id: String?, _ field: String) -> Data {
+        Data("--Example42\r\n\(id.map { "Content-ID: \($0)\r\n" } ?? "")\(field)\r\n\r\n".utf8)
+    }
+
+    /// The `start` parameter of a package that names its SOAP part.
+    private static func root(_ start: String?) -> String { start.map { " start=\"\($0)\";" } ?? "" }
+
     /// The reply as a multipart package of its SOAP part alone, which a
-    /// device can send where no image follows.
-    static func related(_ reply: HTTPReply, start: String = "<control>") -> HTTPReply {
-        var data = Data(
-            "--Example42\r\nContent-ID: <control>\r\nContent-Type: application/xop+xml\r\n\r\n".utf8)
+    /// device can send where no image follows. The part has the Content-ID
+    /// `id`, and the package names `start` as its SOAP part.
+    static func related(
+        _ reply: HTTPReply, start: String? = "<control>", id: String? = "<control>"
+    ) -> HTTPReply {
+        var data = part(id, "Content-Type: application/xop+xml")
         data += reply.data
         data += Data("\r\n--Example42--\r\n".utf8)
         return HTTPReply(
             status: reply.status,
-            contentType:
-                "multipart/related; type=\"application/xop+xml\"; start=\"\(start)\"; boundary=Example42",
+            contentType: "multipart/related; type=\"application/xop+xml\";\(root(start)) boundary=Example42",
             data: data)
     }
 
-    static func multipart(_ image: Data, reference: String = "page%40device") -> HTTPReply {
+    /// A page with its image. The SOAP part has the Content-ID `control`
+    /// and the image has `page`, and the package names `start`.
+    static func multipart(
+        _ image: Data, reference: String = "page%40device", control: String? = "<control>",
+        start: String? = "<control>", page: String? = "<page@device>"
+    ) -> HTTPReply {
         let include = """
             <ScanData><x:Include xmlns:x="http://www.w3.org/2004/08/xop/include" href="cid:\(reference)"/></ScanData>
             """
-        var data = Data(
-            "--Example42\r\nContent-ID: <control>\r\nContent-Type: application/xop+xml\r\n\r\n".utf8)
+        var data = part(control, "Content-Type: application/xop+xml")
         data += reply(.retrieve, include).data
-        data += Data(
-            "\r\n--Example42\r\nContent-ID: <page@device>\r\nContent-Transfer-Encoding: binary\r\n\r\n".utf8)
+        data += Data("\r\n".utf8) + part(page, "Content-Transfer-Encoding: binary")
         data += image
         data += Data("\r\n--Example42--\r\n".utf8)
         return HTTPReply(
-            status: 200, contentType: "multipart/related; start=\"<control>\"; boundary=\"Example42\"",
-            data: data)
+            status: 200, contentType: "multipart/related;\(root(start)) boundary=\"Example42\"", data: data)
     }
 }

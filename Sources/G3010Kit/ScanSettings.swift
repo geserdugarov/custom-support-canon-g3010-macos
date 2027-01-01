@@ -62,6 +62,16 @@ struct ScanRegion: Equatable, Sendable {
     /// can lose a quarter inch there, or an eighth of a shorter length.
     static func unscanned(of length: Int, unitsPerInch: Int) -> Int { min(unitsPerInch / 4, length / 8) }
 
+    /// The shortest that a selection of `length` can come back as, of which
+    /// the ticket asks for `kept`. The selection loses that strip once. What
+    /// clipping to the bed took of it is lost already, so only the rest of
+    /// the strip can still be missing. All that the ticket asks for is never
+    /// too little, and a ticket that rounds to more is measured by itself.
+    static func least(of length: Int, kept: Int, unitsPerInch: Int) -> Int {
+        let whole = max(kept, length)
+        return min(kept, whole - unscanned(of: whole, unitsPerInch: unitsPerInch))
+    }
+
     /// WS-Scan uses thousandths of an inch. Round the edges once and clip
     /// nominal A4/Letter sizes to the device's actual imageable area. A scan
     /// at `dpi` has the pixel in which the nominal bed ends. A selection that

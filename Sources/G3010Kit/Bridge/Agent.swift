@@ -11,12 +11,18 @@ struct Agent {
     /// An interrupt that the token records ends the wait with an error.
     var waitUntilReady: (UUID, Cancellation) throws -> Void = { try Agent.waitForBridge($0, cancel: $1) }
     var lock = ProcessLock("agent")
+    /// The time between two queries of an agent that launchd is stopping.
+    var pause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
     private var domain: String { "gui/\(geteuid())" }
     private var target: String { "\(domain)/\(AgentFiles.label)" }
 
     /// What `launchctl print` exits with when launchd holds no such domain
     /// or no such service in it. `launchctl error` names both numbers.
     static let absent: Set<Int32> = [112, 113]
+
+    /// How often launchd is asked whether an agent that it is stopping is
+    /// gone, a fifth of a second apart.
+    static let stopQueries = 60
 
     /// Any other failure of the query says nothing about the agent, which
     /// may be running. Nothing is changed on the strength of it.
@@ -79,23 +85,41 @@ struct Agent {
     /// Stop the agent that a query has found, and wait until launchd holds
     /// none.
     private func bootout() throws {
+        try requestStop()
+        try awaitGone()
+    }
+
+    /// Ask launchd to stop the agent. It does so after it has answered.
+    private func requestStop() throws {
         guard try launch(["bootout", target], false) == 0 else {
             throw Problem("Cannot stop the AirScan agent.")
         }
-        for _ in 0..<60 {
-            if try !loaded() { return }
-            Thread.sleep(forTimeInterval: 0.2)
+    }
+
+    /// Wait until launchd holds no agent, once it has taken the request to
+    /// stop one. Such an agent does not stay, so a query that still finds it
+    /// says only that it is not gone yet, and a query that fails says nothing
+    /// about it. The next query follows either, until the time to stop is up.
+    private func awaitGone() throws {
+        var failure: Error?
+        for _ in 0..<Self.stopQueries {
+            do {
+                if try !loaded() { return }
+                failure = nil
+            } catch { failure = error }
+            pause(0.2)
         }
-        throw Problem("The AirScan agent is still stopping.")
+        throw failure ?? Problem("The AirScan agent is still stopping.")
     }
 
     /// Take back an agent that this command has loaded. launchd can fail one
     /// query of the agent's state and answer the next. A first query that
     /// fails has stopped nothing, so it is asked once more, and the agent
-    /// that the second one finds is stopped like any other. launchd can also
-    /// stop the agent and then fail the query that confirms it. One more
-    /// query tells whether the agent is gone. It counts as loaded while no
-    /// query says otherwise.
+    /// that the second one finds is stopped like any other. launchctl can
+    /// also stop the agent and end with an error, and the wait for an agent
+    /// that stops can end before a query has found it gone. One more query
+    /// tells whether it is. The agent counts as loaded while no query says
+    /// otherwise.
     private func unloadOrConfirmGone() throws {
         let present: Bool
         do { present = try loaded() } catch { present = try loaded() }
@@ -149,10 +173,16 @@ struct Agent {
         if cancel.cancelled { throw Problem("Interrupted. The AirScan agent was not changed.") }
         // The files that the installation has replaced, once it has begun to.
         var replaced: Set<AgentFiles.Part>?
+        // Whether launchd has taken the request to stop the previous agent.
+        var stopped = false
         do {
-            // launchd can stop the agent and then fail to confirm that it is
-            // gone, so this is taken back like the steps after it.
-            if running { try unload() }
+            // The wait for the agent to be gone can end without an answer,
+            // so this is taken back like the steps after it.
+            if running, try loaded() {
+                try requestStop()
+                stopped = true
+                try awaitGone()
+            }
             if cancel.cancelled { throw Problem("Interrupted before the AirScan agent was replaced.") }
             // A foreground bridge for the same printer can answer the UUID
             // probe. Check for a conflicting listener after bootout.
@@ -171,7 +201,16 @@ struct Agent {
                 }
                 // The previous agent is started where launchd holds none. One
                 // that could not be stopped is still loaded, with its files.
-                if running, try !loaded() { try bootstrap() }
+                // One that launchd is stopping is loaded only until it has
+                // stopped, and nothing would start it after that. A query
+                // that finds it is therefore no reason to leave it. It is
+                // awaited again, and started once it is gone.
+                if stopped {
+                    try awaitGone()
+                    try bootstrap()
+                } else if running, try !loaded() {
+                    try bootstrap()
+                }
             } catch {
                 throw Problem(
                     "Install failed (\(original)). Could not restore the previous agent (\(error)).")

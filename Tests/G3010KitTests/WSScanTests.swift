@@ -146,6 +146,49 @@ final class WSScanTests: XCTestCase {
         XCTAssertThrowsError(try MTOM(image.data.dropLast(4) + third, type: image.contentType))
     }
 
+    func testEnvelopeWithoutAContentIDIsTheFirstPartOfAPackageWithoutStart() throws {
+        // Without `start` the first part is the SOAP part. Nothing refers to
+        // it, so a device can send it without a Content-ID.
+        let plain = Fixture.reply(.create, Fixture.job)
+        let created = try WSOperation.create.response(Fixture.related(plain, start: nil, id: nil))
+        XCTAssertEqual(try WSJob(created.0).id, 17)
+        XCTAssertNil(created.1?.image)
+        let busy = Fixture.related(Fixture.soap(Fixture.busy, status: 500), start: nil, id: nil)
+        XCTAssertThrowsError(try WSOperation.create.response(busy)) { XCTAssertTrue($0 is ScannerBusy) }
+        // The image after it is still found by its own Content-ID alone.
+        let binary = Data([255, 216, 255, 217])
+        let page = try WSOperation.retrieve.response(Fixture.multipart(binary, control: nil, start: nil))
+        XCTAssertEqual(try page.1?.resolve(page.0), binary)
+        let other = try WSOperation.retrieve.response(
+            Fixture.multipart(binary, reference: "wrong", control: nil, start: nil))
+        XCTAssertThrowsError(try other.1?.resolve(other.0)) {
+            XCTAssertEqual($0 as? Problem, Problem("WS-Scan referenced a missing image."))
+        }
+        let unnamed: [HTTPReply] = [
+            // `start` names a part by its Content-ID, which this one lacks.
+            Fixture.related(plain, id: nil), Fixture.multipart(binary, control: nil),
+            // It names the image, which leaves the other part without a name.
+            Fixture.multipart(binary, control: nil, start: "<page@device>"),
+            // The image needs its Content-ID with and without `start`.
+            Fixture.multipart(binary, page: nil), Fixture.multipart(binary, start: nil, page: nil),
+            Fixture.multipart(binary, control: nil, start: nil, page: nil),
+            // A Content-ID that is there names its part.
+            Fixture.related(plain, start: nil, id: "<>"), Fixture.related(plain, start: nil, id: ""),
+            Fixture.multipart(binary, start: nil, page: "<>"),
+        ]
+        for (index, reply) in unnamed.enumerated() {
+            XCTAssertThrowsError(try MTOM(reply.data, type: reply.contentType), "\(index)") {
+                XCTAssertEqual($0 as? Problem, Problem("Malformed WS-Scan multipart response."))
+            }
+        }
+        let bare = Data("--Example42\r\nContent-ID:\r\n\r\n<a/>\r\n--Example42--\r\n".utf8)
+        XCTAssertThrowsError(try MTOM(bare, type: "multipart/related; boundary=Example42"))
+        // A part with a name is the SOAP part of such a package all the same.
+        XCTAssertNoThrow(try MTOM(Fixture.related(plain, start: nil).data, type: busy.contentType))
+        XCTAssertNoThrow(
+            try WSOperation.retrieve.response(Fixture.multipart(binary, start: nil)).1?.resolve(page.0))
+    }
+
     func testFaultsAndUnexpectedReplies() throws {
         for status in [200, 500] {
             XCTAssertThrowsError(try WSOperation.create.response(Fixture.soap(Fixture.busy, status: status)))

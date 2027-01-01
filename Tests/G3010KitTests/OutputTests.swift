@@ -75,8 +75,9 @@ extension ScanFixtures {
     /// their range, in a baseline or an extended sequential frame. The one
     /// coefficient of the block is that level above the middle, eight times
     /// over for the block and divided by the 16 of the quantization table:
-    /// 32 for samples of eight bits and 512 for twelve.
-    static func flatJPEG(depth: Int, extended: Bool) -> Data {
+    /// 32 for samples of eight bits and 512 for twelve. `first` are the
+    /// counts and values of another table for that coefficient.
+    static func flatJPEG(depth: Int, extended: Bool, first: [UInt8]? = nil) -> Data {
         func segment(_ marker: UInt8, _ body: [UInt8]) -> [UInt8] {
             [0xFF, marker, UInt8((body.count + 2) >> 8), UInt8((body.count + 2) & 0xFF)] + body
         }
@@ -86,7 +87,7 @@ extension ScanFixtures {
         file += segment(extended ? 0xC1 : 0xC0, [UInt8(depth), 0, 8, 0, 8, 1, 1, 0x11, 0])
         // Each table has one code of one bit: for a first coefficient of six
         // or ten bits, and for the end of the block.
-        file += segment(0xC4, [0x00, 1] + [UInt8](repeating: 0, count: 15) + [deep ? 10 : 6])
+        file += segment(0xC4, [0x00] + (first ?? [1] + [UInt8](repeating: 0, count: 15) + [deep ? 10 : 6]))
         file += segment(0xC4, [0x10, 1] + [UInt8](repeating: 0, count: 15) + [0])
         file += segment(0xDA, [1, 1, 0x00, 0, 63, 0])
         // The code, a one and zeros for the coefficient, and the end of the
@@ -118,6 +119,25 @@ extension ScanFixtures {
             offset += 12 + length
         }
         return Data(output)
+    }
+
+    /// The same PNG with other scanlines. `change` gets the image data as it
+    /// inflates, and what it leaves is compressed again into one chunk.
+    static func png(_ file: Data, scanlines change: (inout [UInt8]) -> Void) -> Data {
+        png(file) { rows in
+            var size = uLong(1 << 24)
+            var lines = [UInt8](repeating: 0, count: Int(size))
+            let status = rows.withUnsafeBytes {
+                uncompress(&lines, &size, $0.bindMemory(to: UInt8.self).baseAddress, uLong(rows.count))
+            }
+            XCTAssertEqual(status, Z_OK)
+            lines.removeSubrange(Int(size)...)
+            change(&lines)
+            var length = compressBound(uLong(lines.count))
+            var packed = [UInt8](repeating: 0, count: Int(length))
+            XCTAssertEqual(compress(&packed, &length, lines, uLong(lines.count)), Z_OK)
+            return [Data(packed[..<Int(length)])]
+        }
     }
 
     /// An uncompressed TIFF as a scanner writes it: the directory, its longer
@@ -355,12 +375,67 @@ final class OutputTests: XCTestCase {
             }
         }
         // An unscanned strip at the end of the bed is at most a quarter inch,
-        // which is 75 pixels of this 2480 × 3504 pixel page.
-        for (width, height, accepted) in [(2405, 3429, true), (2404, 3504, false), (2480, 3428, false)] {
+        // which is 75 pixels of the 2480 × 3508 that were asked for. The bed
+        // has clipped four of those rows from the ticket, and they count.
+        XCTAssertEqual(ticket, ScanRegion(width: 8267, height: 11680, unitsPerInch: 1000))
+        for (width, height, accepted) in [
+            (2405, 3433, true), (2404, 3504, false), (2480, 3432, false), (2405, 3429, false),
+        ] {
             let reply = try ScanFixtures.sample(width: width, height: height)
             let frame = ScanImage(bytes: reply, settings: a4, regionInMils: ticket)
             XCTAssertEqual((try? frame.convert()) != nil, accepted, "\(width) × \(height)")
         }
+    }
+
+    func testClippingToTheBedCountsAgainstTheUnscannedStrip() throws {
+        // 32 rows at the end of the nominal bed, of which a bed of 11680
+        // mils holds 28. That is the eighth which a selection can lose.
+        let bed = Platen(width: 8500, height: 11680)
+        let region = ScanRegion(y: 3476, width: 300, height: 32)
+        let settings = try ScanSettings(format: .png, region: region)
+        let ticket = try region.wsd(on: bed, dpi: 300)
+        XCTAssertEqual(ticket, ScanRegion(y: 11587, width: 1000, height: 93, unitsPerInch: 1000))
+        func convert(_ width: Int, _ height: Int, geometry: ScanRegion?) -> [Int]? {
+            guard let reply = try? ScanFixtures.sample(width: width, height: height),
+                let page = try? ScanImage(
+                    bytes: reply, settings: settings, regionInMils: geometry, bedInMils: bed
+                ).convert(), let source = CGImageSourceCreateWithData(page as CFData, nil),
+                let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            else { return nil }
+            return [image.width, image.height]
+        }
+        // No further row can be missing from the reply, which would be a
+        // second eighth: seven of the 32 rows in a reply of 25.
+        for (rows, kept) in [(29, 28), (28, 28), (27, nil), (25, nil), (24, nil)] as [(Int, Int?)] {
+            XCTAssertEqual(convert(300, rows, geometry: ticket), kept.map { [300, $0] }, "\(rows)")
+        }
+        // The whole media holds those 28 rows at its end.
+        XCTAssertEqual(convert(300, 3504, geometry: ticket), [300, 28])
+        XCTAssertNil(convert(300, 3501, geometry: ticket))
+        // The other axis was not clipped, and can lose its own eighth.
+        XCTAssertEqual(convert(263, 28, geometry: ticket), [263, 28])
+        XCTAssertNil(convert(262, 28, geometry: ticket))
+        // A selection that the bed holds whole loses the strip as before.
+        let inside = ScanRegion(y: 3400, width: 300, height: 32)
+        let whole = try ScanSettings(format: .png, region: inside)
+        let unclipped = try inside.wsd(on: bed, dpi: 300)
+        XCTAssertEqual(unclipped.height, 107)
+        for (rows, accepted) in [(28, true), (27, false)] {
+            let reply = try ScanFixtures.sample(width: 300, height: rows)
+            let frame = ScanImage(bytes: reply, settings: whole, regionInMils: unclipped, bedInMils: bed)
+            XCTAssertEqual((try? frame.convert()) != nil, accepted, "\(rows)")
+        }
+        // Without a ticket nothing was clipped either.
+        XCTAssertEqual(convert(300, 28, geometry: nil), [300, 28])
+        XCTAssertNil(convert(300, 27, geometry: nil))
+        // A selection that would lose more to the bed gets no ticket.
+        XCTAssertThrowsError(try ScanRegion(y: 3477, width: 300, height: 31).wsd(on: bed, dpi: 300))
+        XCTAssertEqual(ScanRegion.least(of: 32, kept: 28, unitsPerInch: 300), 28)
+        XCTAssertEqual(ScanRegion.least(of: 32, kept: 30, unitsPerInch: 300), 28)
+        XCTAssertEqual(ScanRegion.least(of: 32, kept: 32, unitsPerInch: 300), 28)
+        XCTAssertEqual(ScanRegion.least(of: 32, kept: 33, unitsPerInch: 300), 29)
+        XCTAssertEqual(ScanRegion.least(of: 3508, kept: 3504, unitsPerInch: 300), 3433)
+        XCTAssertEqual(ScanRegion.least(of: 4, kept: 3, unitsPerInch: 150), 3)
     }
 
     func testReplyBeyondTheBedAtTheRequestedResolutionIsRejected() throws {
@@ -727,6 +802,24 @@ final class OutputTests: XCTestCase {
         return tables
     }
 
+    /// Where each Huffman table of a JPEG lies: its class, the place of its
+    /// sixteen counts, and the number of values that follow them.
+    private func huffman(of jpeg: Data) -> [(kind: Int, counts: Int, values: Int)] {
+        let bytes = [UInt8](jpeg)
+        var (tables, at): ([(kind: Int, counts: Int, values: Int)], Int) = ([], 2)
+        while at + 4 <= bytes.count, bytes[at] == 0xFF, bytes[at + 1] != 0xDA, bytes[at + 1] != 0xD9 {
+            let end = at + 2 + (Int(bytes[at + 2]) << 8 | Int(bytes[at + 3]))
+            var table = at + 4
+            while bytes[at + 1] == 0xC4, table < end {
+                let values = bytes[(table + 1)...(table + 16)].reduce(0) { $0 + Int($1) }
+                tables.append((Int(bytes[table] >> 4), table + 1, values))
+                table += 17 + values
+            }
+            at = end
+        }
+        return tables
+    }
+
     /// The JPEG with two bytes for each value of its quantization tables,
     /// the first of them zero.
     private func widened(_ jpeg: Data) -> Data {
@@ -929,6 +1022,84 @@ final class OutputTests: XCTestCase {
         }
     }
 
+    func testHuffmanTablesOfAJPEGAreTablesForItsFrame() throws {
+        // A decoder builds the tables of a scan before it reads a code. It
+        // refuses a table for the first coefficient that names more bits
+        // than such a coefficient has, and one with a code of ones alone.
+        // Image I/O then reads the JPEG strips of a TIFF as black and calls
+        // the page complete, also where the strips use no such code.
+        let packed = [kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: 7]]
+        let tiff = try ScanFixtures.encoded(ScanFixtures.noise(width: 300, height: 900), as: .tiff, packed)
+        try XCTSkipUnless(
+            try ScanFixtures.tiff(tiff, tag: 259).values == [7], "Image I/O wrote no JPEG strips here.")
+        let shared = Data(try ScanFixtures.tiff(tiff, tag: 347).values.map { UInt8($0) })
+        let first = try XCTUnwrap(huffman(of: shared).first { $0.kind == 0 })
+        // The last value of the shared table is the most bits of a first
+        // coefficient where a sample has eight.
+        let last = first.counts + 16 + first.values - 1
+        XCTAssertEqual(shared[last], 11)
+        try assertConversion(true, of: tiff, 300, 900)
+        for bits in [12, 15, 16, 255] {
+            let file = try ScanFixtures.tiff(tiff, tag: 347, set: [last: bits]).file
+            XCTAssertFalse(RasterFile.isWhole(file, as: .tiff), "\(bits)")
+            try assertConversion(false, of: file, 300, 900, "\(bits) bits")
+        }
+        // The one longest code, moved to the length before it, is all ones.
+        let longest = try XCTUnwrap((0..<16).last { shared[first.counts + $0] > 0 })
+        XCTAssertEqual(shared[first.counts + longest], 1)
+        let shorter = first.counts + longest - 1
+        let ones = try ScanFixtures.tiff(
+            tiff, tag: 347, set: [shorter + 1: 0, shorter: Int(shared[shorter]) + 1]
+        ).file
+        XCTAssertFalse(RasterFile.isWhole(ones, as: .tiff))
+        try assertConversion(false, of: ones, 300, 900, "code of ones")
+
+        // The tables of a JPEG itself are held to the same.
+        let jpeg = try ScanFixtures.encoded(ScanFixtures.noise(width: 300, height: 300), as: .jpeg)
+        let own = huffman(of: jpeg).filter { $0.kind == 0 }
+        XCTAssertFalse(own.isEmpty)
+        XCTAssertTrue(RasterFile.isWhole(jpeg, as: .jpeg))
+        for table in own {
+            let last = table.counts + 16 + table.values - 1
+            XCTAssertEqual(jpeg[last], 11)
+            for bits in [12, 16] as [UInt8] {
+                var other = jpeg
+                other[last] = bits
+                XCTAssertFalse(RasterFile.isWhole(other, as: .jpeg), "\(bits)")
+                try assertConversion(false, of: other, 300, 300, "\(bits) bits")
+            }
+            let longest = try XCTUnwrap((0..<16).last { jpeg[table.counts + $0] > 0 })
+            var ones = jpeg
+            ones[table.counts + longest] -= 1
+            ones[table.counts + longest - 1] += 1
+            XCTAssertFalse(RasterFile.isWhole(ones, as: .jpeg))
+        }
+
+        /// A page of one block with another table for its first coefficient.
+        func whole(_ depth: Int, _ counts: [UInt8], _ values: [UInt8]) -> Bool {
+            let table = counts + [UInt8](repeating: 0, count: 16 - counts.count) + values
+            return RasterFile.isWhole(
+                ScanFixtures.flatJPEG(depth: depth, extended: depth == 12, first: table), as: .jpeg)
+        }
+        // The block uses the code of one bit. The table has one of two bits
+        // as well, for up to 11 bits where a sample has eight and up to 15
+        // where it has twelve.
+        for (depth, used, most) in [(8, 6, 11), (12, 10, 15)] as [(Int, UInt8, UInt8)] {
+            XCTAssertTrue(whole(depth, [1, 1], [used, most]), "\(depth)")
+            XCTAssertFalse(whole(depth, [1, 1], [used, most + 1]), "\(depth)")
+            XCTAssertFalse(whole(depth, [1, 1], [most + 1, used]), "\(depth)")
+            // The second code of one bit is a one.
+            XCTAssertFalse(whole(depth, [2], [used, most]), "\(depth)")
+            XCTAssertFalse(whole(depth, [1, 2], [used, most, most]), "\(depth)")
+            XCTAssertTrue(whole(depth, [1, 1, 1], [used, most, most]), "\(depth)")
+        }
+        // A table holds a code for each value of a byte at most: here one of
+        // one bit and 255 of ten, and then one more of eleven.
+        let zeros = [UInt8](repeating: 0, count: 8)
+        XCTAssertTrue(whole(8, [1] + zeros + [255], [6] + [UInt8](repeating: 0, count: 255)))
+        XCTAssertFalse(whole(8, [1] + zeros + [255, 1], [6] + [UInt8](repeating: 0, count: 256)))
+    }
+
     func testPNGWithoutAllOfItsImageDataIsRejectedForEveryOutput() throws {
         // Every chunk is whole and IEND closes the file, so Image I/O reads it
         // as complete, with black rows for the image data that is not there.
@@ -981,6 +1152,62 @@ final class OutputTests: XCTestCase {
                     let cut = ScanFixtures.png(png) { [$0.dropLast()] }
                     XCTAssertThrowsError(try ScanImage.convert(cut, settings: settings), note)
                 }
+            }
+        }
+    }
+
+    func testScanlinesOfAPNGStartWithOneOfItsFilters() throws {
+        // A scanline starts with the number of its filter, from 0 through 4.
+        // Image I/O reads the rows from any other number on as black, in a
+        // page of the right size that it calls complete.
+        let sample = try ScanFixtures.sample(width: 300, height: 300)
+        XCTAssertEqual([sample[24], sample[25], sample[28]], [8, 2, 0])
+        let line = 1 + 3 * 300
+        var count = 0
+        try assertConversion(true, of: ScanFixtures.png(sample) { count = $0.count })
+        XCTAssertEqual(count, 300 * line)
+        for row in [0, 1, 150, 299] {
+            for filter in [5, 6, 255] as [UInt8] {
+                let file = ScanFixtures.png(sample) { $0[row * line] = filter }
+                XCTAssertFalse(RasterFile.isWhole(file, as: .png), "\(filter) in row \(row)")
+                try assertConversion(false, of: file, 300, 300, "\(filter) in row \(row)")
+            }
+            // Each of the five filters is one, and any byte after it a sample.
+            for filter in 0...4 as ClosedRange<UInt8> {
+                let file = ScanFixtures.png(sample) { $0[row * line] = filter }
+                XCTAssertTrue(RasterFile.isWhole(file, as: .png), "\(filter) in row \(row)")
+            }
+            try assertConversion(true, of: ScanFixtures.png(sample) { $0[row * line + 1] = 5 })
+        }
+        // An interlaced image has the scanlines of seven passes, each with
+        // a length of its own, and none where a pass has no pixel.
+        let interlaced = [kCGImagePropertyPNGDictionary: [kCGImagePropertyPNGInterlaceType: 1]]
+        let passes = [
+            (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2),
+        ]
+        for (width, height) in [(300, 300), (301, 151), (5, 3), (3, 9), (1, 1), (9, 2)] {
+            let png = try ScanFixtures.encoded(
+                ScanFixtures.noise(width: width, height: height), as: .png, interlaced)
+            XCTAssertEqual([png[24], png[25], png[28]], [8, 2, 1])
+            // Where the first and the last scanline of each pass start.
+            var (starts, end) = ([Int](), 0)
+            for (x, y, dx, dy) in passes {
+                let (columns, rows) = ((width - x + dx - 1) / dx, (height - y + dy - 1) / dy)
+                guard columns > 0, rows > 0 else { continue }
+                starts += [end, end + (rows - 1) * (1 + 3 * columns)]
+                end += rows * (1 + 3 * columns)
+            }
+            let settings = try ScanFixtures.settings(width, height, format: .tiff)
+            let note = "\(width) × \(height)"
+            let same = ScanFixtures.png(png) { count = $0.count }
+            XCTAssertNoThrow(try ScanImage.convert(same, settings: settings), note)
+            XCTAssertEqual(count, end, note)
+            for start in Set(starts) {
+                let file = ScanFixtures.png(png) { $0[start] = 5 }
+                XCTAssertFalse(RasterFile.isWhole(file, as: .png), "\(note) at \(start)")
+                XCTAssertThrowsError(try ScanImage.convert(file, settings: settings), "\(note) at \(start)")
+                let sound = ScanFixtures.png(png) { $0[start] = 0 }
+                XCTAssertTrue(RasterFile.isWhole(sound, as: .png), "\(note) at \(start)")
             }
         }
     }

@@ -29,7 +29,7 @@ enum RasterFile {
         guard file.prefix(8).elementsEqual(signature) else { return false }
         func number(_ at: Int) -> UInt32 { (0..<4).reduce(0) { $0 << 8 | UInt32(file[at + $1]) } }
         var offset = 8
-        var size: Int?
+        var lines: [(count: Int, bytes: Int)]?
         var rows: [UnsafeRawBufferPointer] = []
         while file.count - offset >= 12 {
             let length = Int(number(offset))
@@ -40,26 +40,28 @@ enum RasterFile {
             guard sum == uLong(number(end)) else { return false }
             let data = UnsafeRawBufferPointer(rebasing: checked.dropFirst(4))
             if offset == 8 {
-                guard checked.prefix(4).elementsEqual("IHDR".utf8), let bytes = inflatedSize(data) else {
+                guard checked.prefix(4).elementsEqual("IHDR".utf8), let described = scanlines(data) else {
                     return false
                 }
-                size = bytes
+                lines = described
             } else if checked.prefix(4).elementsEqual("IDAT".utf8) {
                 rows.append(data)
             } else if checked.prefix(4).elementsEqual("IEND".utf8) {
-                guard end + 4 == file.count, let size else { return false }
-                return inflates(rows, to: size)
+                guard end + 4 == file.count, let lines else { return false }
+                return inflates(rows, to: lines)
             }
             offset = end + 4
         }
         return false
     }
 
-    /// The bytes that the rows of a PNG inflate to, from its header: width,
-    /// height, bit depth, color type, two methods and the interlacing. Each
-    /// row starts with a filter byte. An interlaced image is seven passes
-    /// over a grid of 8 × 8 pixels, each with rows of its own.
-    private static func inflatedSize(_ header: UnsafeRawBufferPointer) -> Int? {
+    /// The scanlines that the rows of a PNG inflate to, from its header:
+    /// width, height, bit depth, color type, two methods and the interlacing.
+    /// Each scanline starts with a filter byte. An interlaced image is seven
+    /// passes over a grid of 8 × 8 pixels, each with scanlines of its own.
+    /// The result has, for each pass that holds any, how many there are and
+    /// the bytes of one.
+    private static func scanlines(_ header: UnsafeRawBufferPointer) -> [(count: Int, bytes: Int)]? {
         guard header.count == 13 else { return nil }
         func number(_ at: Int) -> Int { (0..<4).reduce(0) { $0 << 8 | Int(header[at + $1]) } }
         let (width, height, depth) = (number(0), number(4), Int(header[8]))
@@ -67,21 +69,31 @@ enum RasterFile {
         guard side.contains(width), side.contains(height), [1, 2, 4, 8, 16].contains(depth),
             let samples = channels[header[9]], header[12] <= 1
         else { return nil }
-        func pass(x: Int, y: Int, dx: Int, dy: Int) -> Int {
+        let passes =
+            header[12] == 0
+            ? [(0, 0, 1, 1)]
+            : [
+                (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2),
+                (0, 1, 1, 2),
+            ]
+        return passes.compactMap { x, y, dx, dy in
             let (columns, rows) = ((width - x + dx - 1) / dx, (height - y + dy - 1) / dy)
-            return columns == 0 ? 0 : rows * (1 + (columns * samples * depth + 7) / 8)
+            return columns == 0 || rows == 0 ? nil : (rows, 1 + (columns * samples * depth + 7) / 8)
         }
-        if header[12] == 0 { return pass(x: 0, y: 0, dx: 1, dy: 1) }
-        let passes = [
-            (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2),
-        ]
-        return passes.reduce(0) { $0 + pass(x: $1.0, y: $1.1, dx: $1.2, dy: $1.3) }
     }
 
     /// Whether the chunks hold one zlib stream that ends with the last of
-    /// them and inflates to `size` bytes. A stream that lost its last chunks
-    /// does not end, and one that ends early lacks rows.
-    private static func inflates(_ chunks: [UnsafeRawBufferPointer], to size: Int) -> Bool {
+    /// them and inflates to the scanlines of `lines`. A stream that lost its
+    /// last chunks does not end, and one that ends early lacks rows. A
+    /// scanline starts with one of the five filters, numbered from 0. Image
+    /// I/O reads the rows after any other number as black.
+    private static func inflates(_ chunks: [UnsafeRawBufferPointer], to lines: [(count: Int, bytes: Int)])
+        -> Bool
+    {
+        let size = lines.reduce(0) { $0 + $1.count * $1.bytes }
+        // Where the next scanline starts in the inflated bytes, and which
+        // one of which pass it is.
+        var (next, pass, line) = (0, 0, 0)
         var stream = z_stream()
         guard inflateInit_(&stream, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
             return false
@@ -95,6 +107,7 @@ enum RasterFile {
             stream.next_in = UnsafeMutablePointer(mutating: chunk.bindMemory(to: UInt8.self).baseAddress)
             stream.avail_in = uInt(chunk.count)
             repeat {
+                let before = Int(stream.total_out)
                 status = output.withUnsafeMutableBufferPointer { buffer in
                     stream.next_out = buffer.baseAddress
                     stream.avail_out = uInt(buffer.count)
@@ -104,6 +117,13 @@ enum RasterFile {
                 if status == Z_BUF_ERROR, stream.avail_in == 0 { status = Z_OK }
                 guard status == Z_OK || status == Z_STREAM_END, stream.total_out <= uLong(size) else {
                     return false
+                }
+                // The buffer holds the bytes from `before` on.
+                while next < Int(stream.total_out) {
+                    guard output[next - before] <= 4 else { return false }
+                    next += lines[pass].bytes
+                    line += 1
+                    if line == lines[pass].count { (pass, line) = (pass + 1, 0) }
                 }
             } while status == Z_OK && (stream.avail_in > 0 || stream.avail_out == 0)
             guard stream.avail_in == 0 else { return false }

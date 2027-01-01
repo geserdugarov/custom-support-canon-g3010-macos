@@ -7,6 +7,9 @@ import Foundation
 /// coefficient are skipped. A decoder also needs the quantization table of
 /// each component when its scan starts. Image I/O reads the strips of a TIFF
 /// that lacks one as black, and a page whose tables hold zeros as one gray.
+/// A decoder also builds the Huffman tables of a scan before it reads a code,
+/// and refuses one that is no table for the frame. Image I/O then reads the
+/// strips as black too, whether the scan uses the codes in question or not.
 /// The frame states how many bits a sample has, which nothing in the codes
 /// repeats. With a number that its kind of frame does not allow, Image I/O
 /// decodes a black or a gray page. This reads the sequential frames that a
@@ -36,6 +39,9 @@ enum JPEGContent: Equatable {
 struct JPEGCodes {
     private var entries = [UInt16](repeating: 0, count: 8 << 16)
     private var quantized: Set<UInt8> = []
+    /// The largest value in each table for the first coefficient, which is
+    /// the most bits that such a coefficient has.
+    private var largest = [Int](repeating: 0, count: 4)
 
     /// Go through one JPEG, which has to end with the last byte of `file`.
     mutating func follow(_ file: UnsafeRawBufferPointer) -> JPEGContent? {
@@ -65,7 +71,8 @@ struct JPEGCodes {
                 guard let segment = data.segment(), segment.count == 2 else { return nil }
                 interval = Int(segment[0]) << 8 | Int(segment[1])
             case 0xDA:
-                guard let segment = data.segment(), let scan = frame?.scan(segment, quantized: quantized)
+                guard let segment = data.segment(),
+                    let scan = frame?.scan(segment, quantized: quantized, largest: largest)
                 else { return nil }
                 let whole = entries.withUnsafeBufferPointer { codes in
                     codes.baseAddress.map { data.follow(scan, codes: $0, interval: interval) } ?? false
@@ -83,9 +90,12 @@ struct JPEGCodes {
     /// Each table of a segment starts with its class and number. The count
     /// of codes of each length from 1 to 16 bits and their values follow.
     /// Codes of one length count up, and the next length goes on from there
-    /// with one more bit.
+    /// with one more bit. That leaves no code of ones alone, which would
+    /// leave nothing to go on from. A value has one byte, so a table holds
+    /// 256 of them at most. A decoder refuses any other table.
     private mutating func define(_ segment: UnsafeBufferPointer<UInt8>) -> Bool {
-        entries.withUnsafeMutableBufferPointer { entries in
+        var sizes = largest
+        let valid = entries.withUnsafeMutableBufferPointer { entries in
             guard let tables = entries.baseAddress else { return false }
             var at = 0
             while at < segment.count {
@@ -96,7 +106,9 @@ struct JPEGCodes {
                 var (code, value) = (0, at + 17)
                 for length in 1...16 {
                     for _ in 0..<Int(segment[at + length]) {
-                        guard value < segment.count, code < (1 << length) else { return false }
+                        guard value < segment.count, value < at + 17 + 256, code < (1 << length) - 1 else {
+                            return false
+                        }
                         let entry = UInt16(length << 8) | UInt16(segment[value])
                         let first = code << (16 - length)
                         for slot in first..<(first + (1 << (16 - length))) { table[slot] = entry }
@@ -105,10 +117,13 @@ struct JPEGCodes {
                     }
                     code <<= 1
                 }
+                if kind == 0 { sizes[number] = segment[(at + 17)..<value].max().map(Int.init) ?? 0 }
                 at = value
             }
             return true
         }
+        largest = sizes
+        return valid
     }
 
     /// Each table of a segment starts with its precision and number. Its 64
@@ -186,8 +201,13 @@ private struct JPEGFrame {
     /// The number of components, then the identifier and the two tables of
     /// each one, and three bytes that a sequential scan leaves at 0, 63 and 0.
     /// The quantization table that the frame names for a component has to be
-    /// among the `quantized` ones by now. One that follows is too late.
-    mutating func scan(_ segment: UnsafeBufferPointer<UInt8>, quantized: Set<UInt8>) -> JPEGScan? {
+    /// among the `quantized` ones by now. One that follows is too late. The
+    /// first coefficient of a block has up to 11 bits where a sample has
+    /// eight, and up to 15 where it has twelve. A table whose `largest`
+    /// value is more is none for this frame, whichever of its codes occur.
+    mutating func scan(
+        _ segment: UnsafeBufferPointer<UInt8>, quantized: Set<UInt8>, largest: [Int]
+    ) -> JPEGScan? {
         guard let count = segment.first.map(Int.init), segment.count == 4 + 2 * count,
             (1...components.count).contains(count),
             segment[1 + 2 * count] == 0, segment[2 + 2 * count] == 63, segment[3 + 2 * count] == 0
@@ -202,7 +222,7 @@ private struct JPEGFrame {
             let tables = segment[2 + 2 * item]
             guard let index = components.firstIndex(where: { $0.id == segment[1 + 2 * item] }),
                 !components[index].scanned, quantized.contains(components[index].table),
-                tables >> 4 <= 3, tables & 15 <= 3
+                tables >> 4 <= 3, tables & 15 <= 3, largest[Int(tables >> 4)] <= (depth == 8 ? 11 : 15)
             else { return nil }
             components[index].scanned = true
             let component = components[index]

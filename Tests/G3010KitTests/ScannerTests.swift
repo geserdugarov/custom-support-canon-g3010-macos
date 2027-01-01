@@ -68,19 +68,24 @@ final class ScannerTests: XCTestCase {
 
     func testDeviceThatPackagesEveryReplyAsMultipartIsReadTheSame() throws {
         // The replies without an image come as a package of the envelope
-        // alone. A busy scanner is tried again, and the job is created.
-        device.control = { Fixture.related($0) }
-        device.creationErrors = 1
-        XCTAssertEqual(try scanner.probe().resolutions, [150, 300])
-        device.calls = []
-        let output = try scanner.read(ScanSettings(), cancel: Cancellation())
-        XCTAssertEqual(output.bytes, Data([27, 0, 255]))
-        XCTAssertEqual(
-            device.calls,
-            [
-                "GetScannerElementsRequest", "CreateScanJobRequest",
-                "GetScannerElementsRequest", "CreateScanJobRequest", "RetrieveImageRequest",
-            ])
+        // alone. A busy scanner is tried again, and the job is created. The
+        // package names its SOAP part, or has it first and without a name.
+        for named in [false, true] {
+            let id = named ? "<control>" : nil
+            device.control = { Fixture.related($0, start: id, id: id) }
+            device.retrieve = { Fixture.multipart(Data([27, 0, 255]), control: id, start: id) }
+            device.creationErrors = 1
+            XCTAssertEqual(try scanner.probe().resolutions, [150, 300])
+            device.calls = []
+            let output = try scanner.read(ScanSettings(), cancel: Cancellation())
+            XCTAssertEqual(output.bytes, Data([27, 0, 255]))
+            XCTAssertEqual(
+                device.calls,
+                [
+                    "GetScannerElementsRequest", "CreateScanJobRequest",
+                    "GetScannerElementsRequest", "CreateScanJobRequest", "RetrieveImageRequest",
+                ])
+        }
         // A page that comes without its image is no page, and its job is
         // cancelled on the scanner.
         device.calls = []
@@ -280,6 +285,29 @@ final class ScannerTests: XCTestCase {
                     device.calls, ["GetScannerElementsRequest", "CreateScanJobRequest", "CancelJobRequest"],
                     reported)
             }
+        }
+    }
+
+    func testReportedRegionOfAClippedSelectionLosesNoFurtherStrip() throws {
+        // 32 rows at the end of the nominal bed. This bed of 11680 mils
+        // holds 93 of their 107 mils, less the eighth that they can lose.
+        let settings = try ScanSettings(region: ScanRegion(y: 3476, width: 300, height: 32))
+        func region(_ width: Int, _ height: Int) -> String {
+            """
+            <ScanRegion>
+            <ScanRegionXOffset>0</ScanRegionXOffset><ScanRegionYOffset>11587</ScanRegionYOffset>
+            <ScanRegionWidth>\(width)</ScanRegionWidth><ScanRegionHeight>\(height)</ScanRegionHeight>
+            </ScanRegion>
+            """
+        }
+        // The scanner's pixel grid moves an edge by 3 mils at most. A region
+        // that ends before another strip would lose a second eighth.
+        for (height, accepted) in [(93, true), (90, true), (89, false), (82, false), (79, false)] {
+            assertRetrieval(accepted, of: settings, front: region(1000, height))
+        }
+        // The other axis was not clipped, and can end an eighth short.
+        for (width, accepted) in [(875, true), (872, true), (871, false)] {
+            assertRetrieval(accepted, of: settings, front: region(width, 93))
         }
     }
 

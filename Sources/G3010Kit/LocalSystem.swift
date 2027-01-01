@@ -38,23 +38,35 @@ struct DefaultPrinter: Equatable {
     /// the lpoptions files. That is the scheduler's, unless a variable or
     /// the printer last used names another. `options` are those files in the
     /// order in which they are read, each with its text where it exists.
+    /// `resolved` is the destination that the library ends up with for a
+    /// program that names none, and nil where it finds no such printer.
     static func effective(
-        environment: [String: String], library: String?, scheduler: String?,
+        environment: [String: String], library: String?, scheduler: String?, resolved: String?,
         options: [(file: String, text: String?)]
     ) -> DefaultPrinter {
         func destination(_ text: String) -> String { String(text.prefix { $0 != "/" }) }
+        // CUPS compares queue names without regard to case.
+        func same(_ one: String?, _ other: String?) -> Bool { one?.lowercased() == other?.lowercased() }
         // Some systems set PRINTER to lp where no printer is meant.
         for variable in ["LPDEST", "PRINTER"] {
             if let value = environment[variable], variable == "LPDEST" || value != "lp" {
                 return DefaultPrinter(name: destination(value), source: .environment(variable))
             }
         }
-        // CUPS compares queue names without regard to case.
-        if let library, destination(library).lowercased() != scheduler?.lowercased() {
+        if let library, !same(destination(library), scheduler) {
             return DefaultPrinter(name: destination(library), source: .lastUsed)
         }
         for (file, text) in options {
-            if let name = text.flatMap(named) { return DefaultPrinter(name: name, source: .options(file)) }
+            guard let name = text.flatMap(named) else { continue }
+            // The printer last used can be the scheduler's default as well.
+            // The library gives one name for both, and reads a Default line
+            // only where no printer was last used. Where it ends up with the
+            // scheduler's default although the line names another printer,
+            // it has not read the line.
+            if let resolved, same(resolved, scheduler), !same(resolved, name) {
+                return DefaultPrinter(name: resolved, source: .lastUsed)
+            }
+            return DefaultPrinter(name: name, source: .options(file))
         }
         return DefaultPrinter(name: scheduler, source: .scheduler)
     }
@@ -108,8 +120,9 @@ enum CUPS {
     /// The default printer of this user's programs. `lpadmin -d` sets the
     /// scheduler's default, and the CUPS library asks for that one last. The
     /// library itself tells what the variables and the printer last used
-    /// name, over the same connection to the local scheduler. The user's
-    /// lpoptions files are read here for their Default line alone.
+    /// name, and which destination it ends up with, over the same connection
+    /// to the local scheduler. The user's lpoptions files are read here for
+    /// their Default line alone, which tells why it is that destination.
     static func defaultPrinter() throws -> DefaultPrinter {
         try ask(IPP_OP_CUPS_GET_DEFAULT) { http, response in
             let status = ippGetStatusCode(response)
@@ -120,6 +133,10 @@ enum CUPS {
             let scheduler = ippFindAttribute(response, "printer-name", IPP_TAG_NAME)
                 .flatMap { ippGetString($0, 0, nil) }.map { String(cString: $0) }
             let library = cupsGetDefault2(http).map { String(cString: $0) }
+            // A default that names no printer of the scheduler resolves to none.
+            let found = cupsGetNamedDest(http, nil, nil)
+            defer { cupsFreeDests(1, found) }
+            let resolved = found.flatMap { $0.pointee.name }.map { String(cString: $0) }
             // The library finds the two files by these variables as well.
             let environment = ProcessInfo.processInfo.environment
             let home = environment["HOME"] ?? NSHomeDirectory()
@@ -133,7 +150,8 @@ enum CUPS {
                 return (file: name, text: bytes.map { String(decoding: $0, as: UTF8.self) })
             }
             return .effective(
-                environment: environment, library: library, scheduler: scheduler, options: options)
+                environment: environment, library: library, scheduler: scheduler, resolved: resolved,
+                options: options)
         }
     }
 

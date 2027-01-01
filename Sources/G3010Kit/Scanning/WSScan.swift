@@ -119,6 +119,9 @@ struct PixelSize: Equatable {
 
 struct WSTicket {
     let xml: String
+    /// The selection as it was asked for, in its own units.
+    let selection: ScanRegion
+    /// What the ticket asks for of it, which the device's bed has clipped.
     let regionInMils: ScanRegion
     let bed: Platen
     let dpi: Int
@@ -164,12 +167,17 @@ struct WSTicket {
         }
         // The reply is the selection, which like its image can end before an
         // unscanned strip, or the whole input media around it, which the
-        // converter crops. Any other area is another part of the page.
+        // converter crops. Any other area is another part of the page. The
+        // strip is allowed once, for the length that was asked for. What
+        // clipping to the bed took of that counts as lost already.
         let r = regionInMils
-        func strip(_ size: Int) -> Int { ScanRegion.unscanned(of: size, unitsPerInch: r.unitsPerInch) }
+        func strip(_ size: Int, of asked: Int) -> Int {
+            let length = (asked * 1000 + selection.unitsPerInch / 2) / selection.unitsPerInch
+            return size - ScanRegion.least(of: length, kept: size, unitsPerInch: r.unitsPerInch)
+        }
         let kept =
-            spans(used.x, used.width, from: r.x, r.width, short: strip(r.width))
-            && spans(used.y, used.height, from: r.y, r.height, short: strip(r.height))
+            spans(used.x, used.width, from: r.x, r.width, short: strip(r.width, of: selection.width))
+            && spans(used.y, used.height, from: r.y, r.height, short: strip(r.height, of: selection.height))
         let media =
             spans(used.x, used.width, from: 0, r.x + r.width)
             && spans(used.y, used.height, from: 0, r.y + r.height)
@@ -284,6 +292,8 @@ struct ScannerProfile: Equatable {
             </w:DocumentParameters>
             </w:ScanTicket>
             """
-        return WSTicket(xml: xml, regionInMils: r, bed: platen, dpi: settings.dpi, color: settings.color)
+        return WSTicket(
+            xml: xml, selection: settings.region, regionInMils: r, bed: platen, dpi: settings.dpi,
+            color: settings.color)
     }
 }

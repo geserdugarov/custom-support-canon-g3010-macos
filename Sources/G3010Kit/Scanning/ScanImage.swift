@@ -104,13 +104,20 @@ struct ScanImage {
         let r = regionInMils ?? settings.region
         let scale = r.unitsPerInch
         func pixels(_ units: Int) -> Int { (units * settings.dpi + scale / 2) / scale }
+        // The selection as it was asked for. The ticket can hold less of it,
+        // which the device's bed has clipped.
+        let asked = settings.region
+        func requested(_ units: Int) -> Int {
+            (units * settings.dpi + asked.unitsPerInch / 2) / asked.unitsPerInch
+        }
         // Without the limits of the device, the nominal glass is the bed.
         let glass = ScanRegion.bed(unitsPerInch: scale)
         let bed = (regionInMils == nil ? nil : bedInMils) ?? Platen(width: glass.width, height: glass.height)
         /// The pixels to keep on one axis when the reply holds the whole input
         /// `media` and when it is an already cropped `page`, where each fits.
+        /// `asked` is the length of the selection before it was clipped.
         func bounds(
-            _ extent: Int, offset: Int, length: Int, bed: Int
+            _ extent: Int, offset: Int, length: Int, asked: Int, bed: Int
         ) -> (media: Range<Int>?, page: Range<Int>?, exact: Bool) {
             let origin = pixels(offset)
             let end = max(origin + 1, pixels(offset + length))
@@ -118,8 +125,9 @@ struct ScanImage {
             // The difference of two rounded edges can be a pixel off.
             let size = max(1, pixels(length))
             // A reply that is shorter than the unscanned strip allows has
-            // lost part of the page.
-            let least = size - ScanRegion.unscanned(of: size, unitsPerInch: settings.dpi)
+            // lost part of the page. The strip is allowed once, for the
+            // length that was asked for. What clipping took counts as lost.
+            let least = ScanRegion.least(of: requested(asked), kept: size, unitsPerInch: settings.dpi)
             // Without a margin a short reply starts at the same pixel either way.
             // No media is longer than the bed at this resolution, whose far
             // edge rounds to a pixel. A longer reply has another resolution.
@@ -131,8 +139,9 @@ struct ScanImage {
             // page has another length, even if the offset rounds to no pixels.
             return (media, page, extent == end && end != size)
         }
-        let width = bounds(image.width, offset: r.x, length: r.width, bed: bed.width)
-        let height = bounds(image.height, offset: r.y, length: r.height, bed: bed.height)
+        let width = bounds(image.width, offset: r.x, length: r.width, asked: asked.width, bed: bed.width)
+        let height = bounds(
+            image.height, offset: r.y, length: r.height, asked: asked.height, bed: bed.height)
         // The reply is one kind of frame, so a reading has to fit both axes.
         // A scanner that announced its frame has settled which one it is.
         var frame: (x: Range<Int>, y: Range<Int>)?

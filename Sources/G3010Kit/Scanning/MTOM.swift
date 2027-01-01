@@ -4,6 +4,9 @@ import Foundation
 /// page with it. A reply without a page, like a job, a fault or the settings
 /// of the scanner, can come as the envelope alone in the same packaging.
 /// Delimiters must start a line and the XOP reference must name the image.
+/// The envelope is the part that the `start` parameter names. A package
+/// without that parameter has it as the first part, which then needs no
+/// Content-ID, because nothing refers to it.
 struct MTOM {
     let envelope: Data
     /// The attachment and its Content-ID, where the reply has one.
@@ -40,7 +43,7 @@ struct MTOM {
         guard remaining.starts(with: separator) else { throw malformed }
         remaining = remaining.dropFirst(separator.count)
 
-        var parts: [(id: String, body: Data.SubSequence)] = []
+        var parts: [(id: String?, body: Data.SubSequence)] = []
         while !remaining.starts(with: final) {
             guard parts.count < 2, remaining.starts(with: crlf),
                 let end = remaining.prefix(16_384).range(of: endHeaders),
@@ -48,7 +51,7 @@ struct MTOM {
             else { throw malformed }
             var id: String?
             for line in header.components(separatedBy: "\r\n") {
-                let fields = line.split(separator: ":", maxSplits: 1)
+                let fields = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
                 guard fields.count == 2 else { continue }
                 let value = fields[1].trimmingCharacters(in: .whitespaces)
                 switch fields[0].lowercased() {
@@ -58,7 +61,8 @@ struct MTOM {
                 default: break
                 }
             }
-            guard let id, !id.isEmpty else { throw malformed }
+            // A part can do without a Content-ID, but not with an empty one.
+            guard id != "" else { throw malformed }
             remaining = remaining[end.upperBound...]
             var search = remaining
             while true {
@@ -77,11 +81,20 @@ struct MTOM {
         // The envelope is the part that `start` names, and the first one
         // without it. The other part, where there is one, is the image.
         guard let first = parts.first, parts.count == 1 || first.id != parts[1].id else { throw malformed }
-        if parts.count == 2, start == parts[1].id { parts.swapAt(0, 1) }
-        guard start == nil || start == parts[0].id else { throw malformed }
+        if let start {
+            if parts.count == 2, start == parts[1].id { parts.swapAt(0, 1) }
+            guard start == parts[0].id else { throw malformed }
+        }
         envelope = parts[0].body
-        image = parts.count == 2 ? parts[1].body : nil
-        contentID = parts.count == 2 ? parts[1].id : nil
+        guard parts.count == 2 else {
+            image = nil
+            contentID = nil
+            return
+        }
+        // The envelope refers to the image by its Content-ID.
+        guard let id = parts[1].id else { throw malformed }
+        image = parts[1].body
+        contentID = id
     }
 
     /// Only the reply that returns a page needs the attachment.
