@@ -3,12 +3,13 @@ import UniformTypeIdentifiers
 import zlib
 
 /// Image I/O can report a complete image for a file that was cut short, and
-/// decode the missing part as black. Each raster type says where it ends.
+/// decode the missing part as black or gray. Each raster type says where it
+/// ends, and how much image data its rows need.
 enum RasterFile {
     static func isWhole(_ bytes: Data, as type: UTType) -> Bool {
         bytes.withUnsafeBytes { file in
             switch type {
-            case .jpeg: file.suffix(2).elementsEqual([0xFF, 0xD9])
+            case .jpeg: jpeg(file)
             case .png: png(file)
             case .tiff: tiff(file)
             default: false
@@ -16,13 +17,20 @@ enum RasterFile {
         }
     }
 
+    /// The converter takes no image with a longer side, so none is inflated
+    /// to find that out. The sizes below stay far from overflow.
+    private static let side = 1...ScanImage.longestSide
+
     /// A PNG is its signature and whole chunks through IEND. A chunk holds
-    /// its length, type, data and a checksum of the type and data.
+    /// its length, type, data and a checksum of the type and data. The first
+    /// one is the header, and the IDAT chunks together hold the rows.
     private static func png(_ file: UnsafeRawBufferPointer) -> Bool {
         let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
         guard file.prefix(8).elementsEqual(signature) else { return false }
         func number(_ at: Int) -> UInt32 { (0..<4).reduce(0) { $0 << 8 | UInt32(file[at + $1]) } }
         var offset = 8
+        var size: Int?
+        var rows: [UnsafeRawBufferPointer] = []
         while file.count - offset >= 12 {
             let length = Int(number(offset))
             guard length <= file.count - offset - 12 else { return false }
@@ -30,14 +38,83 @@ enum RasterFile {
             let checked = UnsafeRawBufferPointer(rebasing: file[(offset + 4)..<end])
             let sum = crc32(0, checked.bindMemory(to: UInt8.self).baseAddress, uInt(checked.count))
             guard sum == uLong(number(end)) else { return false }
-            if checked.prefix(4).elementsEqual("IEND".utf8) { return end + 4 == file.count }
+            let data = UnsafeRawBufferPointer(rebasing: checked.dropFirst(4))
+            if offset == 8 {
+                guard checked.prefix(4).elementsEqual("IHDR".utf8), let bytes = inflatedSize(data) else {
+                    return false
+                }
+                size = bytes
+            } else if checked.prefix(4).elementsEqual("IDAT".utf8) {
+                rows.append(data)
+            } else if checked.prefix(4).elementsEqual("IEND".utf8) {
+                guard end + 4 == file.count, let size else { return false }
+                return inflates(rows, to: size)
+            }
             offset = end + 4
         }
         return false
     }
 
+    /// The bytes that the rows of a PNG inflate to, from its header: width,
+    /// height, bit depth, color type, two methods and the interlacing. Each
+    /// row starts with a filter byte. An interlaced image is seven passes
+    /// over a grid of 8 × 8 pixels, each with rows of its own.
+    private static func inflatedSize(_ header: UnsafeRawBufferPointer) -> Int? {
+        guard header.count == 13 else { return nil }
+        func number(_ at: Int) -> Int { (0..<4).reduce(0) { $0 << 8 | Int(header[at + $1]) } }
+        let (width, height, depth) = (number(0), number(4), Int(header[8]))
+        let channels: [UInt8: Int] = [0: 1, 2: 3, 3: 1, 4: 2, 6: 4]
+        guard side.contains(width), side.contains(height), [1, 2, 4, 8, 16].contains(depth),
+            let samples = channels[header[9]], header[12] <= 1
+        else { return nil }
+        func pass(x: Int, y: Int, dx: Int, dy: Int) -> Int {
+            let (columns, rows) = ((width - x + dx - 1) / dx, (height - y + dy - 1) / dy)
+            return columns == 0 ? 0 : rows * (1 + (columns * samples * depth + 7) / 8)
+        }
+        if header[12] == 0 { return pass(x: 0, y: 0, dx: 1, dy: 1) }
+        let passes = [
+            (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2),
+        ]
+        return passes.reduce(0) { $0 + pass(x: $1.0, y: $1.1, dx: $1.2, dy: $1.3) }
+    }
+
+    /// Whether the chunks hold one zlib stream that ends with the last of
+    /// them and inflates to `size` bytes. A stream that lost its last chunks
+    /// does not end, and one that ends early lacks rows.
+    private static func inflates(_ chunks: [UnsafeRawBufferPointer], to size: Int) -> Bool {
+        var stream = z_stream()
+        guard inflateInit_(&stream, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
+            return false
+        }
+        defer { inflateEnd(&stream) }
+        var output = [UInt8](repeating: 0, count: 1 << 16)
+        var status = Z_OK
+        for chunk in chunks where !chunk.isEmpty {
+            // Nothing follows the end of the stream.
+            guard status == Z_OK else { return false }
+            stream.next_in = UnsafeMutablePointer(mutating: chunk.bindMemory(to: UInt8.self).baseAddress)
+            stream.avail_in = uInt(chunk.count)
+            repeat {
+                status = output.withUnsafeMutableBufferPointer { buffer in
+                    stream.next_out = buffer.baseAddress
+                    stream.avail_out = uInt(buffer.count)
+                    return inflate(&stream, Z_NO_FLUSH)
+                }
+                // The input was used up just as the buffer got full.
+                if status == Z_BUF_ERROR, stream.avail_in == 0 { status = Z_OK }
+                guard status == Z_OK || status == Z_STREAM_END, stream.total_out <= uLong(size) else {
+                    return false
+                }
+            } while status == Z_OK && (stream.avail_in > 0 || stream.avail_out == 0)
+            guard stream.avail_in == 0 else { return false }
+        }
+        return status == Z_STREAM_END && stream.total_out == uLong(size)
+    }
+
     /// A TIFF directory names where its longer values and the strips or tiles
-    /// of the image are. All of them have to lie within the file.
+    /// of the image are. All of them have to lie within the file. Rows that
+    /// are not compressed have a known size, which each strip or tile has to
+    /// hold. Compressed ones are as long as the directory says.
     private static func tiff(_ file: UnsafeRawBufferPointer) -> Bool {
         guard file.count >= 8, file[0] == file[1], file[0] == 0x49 || file[0] == 0x4D else { return false }
         let order = file[0] == 0x49 ? [3, 2, 1, 0] : [0, 1, 2, 3]
@@ -49,9 +126,15 @@ enum RasterFile {
             let count = number(directory, bytes: 2), directory + 6 + 12 * count <= file.count
         else { return false }
         let sizes = [1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8]
-        // Where each strip or tile starts, and how many bytes it holds.
-        let strips = (offsets: 273, lengths: 279)
-        let tiles = (offsets: 324, lengths: 325)
+        // The size of the image, of a sample and of a pixel, and the layout.
+        let (width, height, bits, compression, samples, planar) = (256, 257, 258, 259, 277, 284)
+        // Where each strip or tile starts, how many bytes it holds and its size.
+        let strips = (offsets: 273, lengths: 279, rows: 278)
+        let tiles = (offsets: 324, lengths: 325, width: 322, rows: 323)
+        let layout = [
+            width, height, bits, compression, samples, planar, strips.offsets, strips.lengths, strips.rows,
+            tiles.offsets, tiles.lengths, tiles.width, tiles.rows,
+        ]
         var lists: [Int: [Int]] = [:]
         for entry in (0..<count).map({ directory + 2 + 12 * $0 }) {
             guard let tag = number(entry, bytes: 2), let type = number(entry + 2, bytes: 2),
@@ -64,16 +147,40 @@ enum RasterFile {
                 guard let pointer = number(start), values * size <= file.count - pointer else { return false }
                 start = pointer
             }
-            guard [strips.offsets, strips.lengths, tiles.offsets, tiles.lengths].contains(tag) else {
-                continue
-            }
+            guard layout.contains(tag) else { continue }
             guard type == 3 || type == 4 else { return false }
             lists[tag] = (0..<values).compactMap { number(start + size * $0, bytes: size) }
         }
-        let data = lists[strips.offsets] == nil ? tiles : strips
-        guard let offsets = lists[data.offsets], let lengths = lists[data.lengths],
-            !offsets.isEmpty, offsets.count == lengths.count
+        let tiled = lists[strips.offsets] == nil
+        guard let offsets = lists[tiled ? tiles.offsets : strips.offsets],
+            let lengths = lists[tiled ? tiles.lengths : strips.lengths],
+            !offsets.isEmpty, offsets.count == lengths.count,
+            zip(offsets, lengths).allSatisfy({ $0 <= file.count - $1 })
         else { return false }
-        return zip(offsets, lengths).allSatisfy { $0 <= file.count - $1 }
+        guard lists[compression]?.first ?? 1 == 1 else { return true }
+
+        let channels = lists[samples]?.first ?? 1
+        var depths = lists[bits] ?? [1]
+        if depths.count == 1 { depths = Array(repeating: depths[0], count: channels) }
+        guard let columns = lists[width]?.first, let lines = lists[height]?.first,
+            side.contains(columns), side.contains(lines), (1...16).contains(channels),
+            depths.count == channels, depths.allSatisfy((1...64).contains)
+        else { return false }
+        // Separate planes hold one sample of each pixel, and each has its own
+        // strips or tiles.
+        let planes = lists[planar]?.first == 2 ? depths : [depths.reduce(0, +)]
+        // The pixels across and down one strip or tile, and how many there
+        // are in a plane. Only the last strip is shorter. A tile is padded.
+        let across = tiled ? lists[tiles.width]?.first ?? 0 : columns
+        let down = tiled ? lists[tiles.rows]?.first ?? 0 : min(lists[strips.rows]?.first ?? lines, lines)
+        guard side.contains(across), side.contains(down) else { return false }
+        let pieces = (tiled ? (columns + across - 1) / across : 1) * ((lines + down - 1) / down)
+        guard lengths.count >= planes.count * pieces else { return false }
+        return planes.enumerated().allSatisfy { plane, depth in
+            (0..<pieces).allSatisfy { piece in
+                let rows = tiled ? down : min(down, lines - piece * down)
+                return lengths[plane * pieces + piece] >= rows * ((across * depth + 7) / 8)
+            }
+        }
     }
 }

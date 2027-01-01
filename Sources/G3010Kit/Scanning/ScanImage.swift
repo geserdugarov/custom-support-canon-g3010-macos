@@ -19,6 +19,10 @@ struct ScanImage {
     /// The pixel size that the scanner announced for this job, if it did.
     var announced: PixelSize? = nil
 
+    /// The bed's length at 600 dpi, with room for a reported bed that is
+    /// somewhat longer than the nominal one.
+    static let longestSide = 7200
+
     static func convert(_ bytes: Data, settings: ScanSettings) throws -> Data {
         try ScanImage(bytes: bytes, settings: settings, regionInMils: nil).convert()
     }
@@ -39,7 +43,7 @@ struct ScanImage {
             properties[kCGImagePropertyOrientation].map({ $0 as? Int == 1 }) ?? true,
             let width = properties[kCGImagePropertyPixelWidth] as? Int,
             let height = properties[kCGImagePropertyPixelHeight] as? Int,
-            (1...5300).contains(width), (1...7200).contains(height),
+            (1...5300).contains(width), (1...Self.longestSide).contains(height),
             let image = CGImageSourceCreateImageAtIndex(
                 source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
             image.width == width, image.height == height,
@@ -58,7 +62,11 @@ struct ScanImage {
         guard settings.color == .gray || (space?.baseColorSpace ?? space)?.model == .rgb else {
             throw Problem("The scanner returned an image without color for a color scan.")
         }
-        let selected = try selection(in: image)
+        // The density that the raster states for itself, where it does.
+        let stated = [kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight].compactMap {
+            (properties[$0] as? NSNumber)?.doubleValue
+        }
+        let selected = try selection(in: image, density: stated)
         let gray = settings.color == .gray && selected.colorSpace?.model != .monochrome
         let page = try gray ? grayscale(selected) : selected
         let dpi = settings.dpi
@@ -93,16 +101,14 @@ struct ScanImage {
 
     /// Some devices return the whole input media, including the margins
     /// before the requested region. Never pass that whole frame to the client.
-    private func selection(in image: CGImage) throws -> CGImage {
+    private func selection(in image: CGImage, density: [Double]) throws -> CGImage {
         let invalid = Problem("The returned image does not match the requested scan region.")
         let r = regionInMils ?? settings.region
         let scale = r.unitsPerInch
         func pixels(_ units: Int) -> Int { (units * settings.dpi + scale / 2) / scale }
         // Without the limits of the device, the nominal glass is the bed.
-        let glass = Paper.full.region
-        let bed =
-            (regionInMils == nil ? nil : bedInMils)
-            ?? Platen(width: glass.width * scale / 300, height: glass.height * scale / 300)
+        let glass = ScanRegion.bed(unitsPerInch: scale)
+        let bed = (regionInMils == nil ? nil : bedInMils) ?? Platen(width: glass.width, height: glass.height)
         /// The pixels to keep on one axis when the reply holds the whole input
         /// `media` and when it is an already cropped `page`, where each fits.
         func bounds(
@@ -139,6 +145,18 @@ struct ScanImage {
         if reported != .selection, let x = width.media, let y = height.media,
             frame == nil || width.exact || height.exact
         {
+            // A reply that is larger than the page is the whole media only at
+            // the requested resolution. Its pixels are as many as the page has
+            // at a higher one, which a raster that states its density names.
+            // A unit of dots per centimeter rounds that by less than a percent.
+            let dpi = Double(settings.dpi)
+            if width.page == nil || height.page == nil,
+                let other = density.first(where: { abs($0 - dpi) * 100 > dpi })
+            {
+                throw Problem(
+                    "The scanner returned a \(image.width) × \(image.height) pixel image at "
+                        + "\(Int(other.rounded())) dpi instead of the requested \(settings.dpi) dpi.")
+            }
             frame = (x, y)
         }
         guard let (x, y) = frame else { throw invalid }

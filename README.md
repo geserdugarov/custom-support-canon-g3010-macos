@@ -56,7 +56,7 @@ dist/g3010 install --dry-run
 dist/g3010 install --queue Canon_G3010 --test
 ```
 
-The last command configures printing and sends one real test page. Omit `--test` to skip printing. Use `--default` only if you want to change the default printer. Supply `--host` to use a fixed LPD destination when Bonjour discovery fails.
+The last command configures printing and sends one real test page. Omit `--test` to skip printing. Use `--default` only if you want to change the default printer. Supply `--host` to use a fixed LPD destination when Bonjour discovery fails. Control-C stops the setup once the running CUPS tool has ended, and the message says how far it got.
 
 For a foreground Image Capture session run `dist/g3010 bridge run --host pixma.local` and press Control-C to stop. To start the service at login instead, run these commands as the signed-in user.
 
@@ -66,7 +66,7 @@ dist/g3010 bridge status
 dist/g3010 bridge doctor
 ```
 
-Use `bridge start` and `bridge stop` to control a saved service. After upgrading the app, `bridge doctor --repair` replaces the service executable with the current one, preserves the saved printer identity, restarts it and checks both endpoints. A plain `doctor` never repairs anything. No diagnostic command starts a physical scan.
+Use `bridge start` and `bridge stop` to control a saved service. After upgrading the app, `bridge doctor --repair` replaces the service executable with the current one, preserves the saved printer identity, restarts it and checks both endpoints. Control-C during `bridge install`, `bridge start` or a repair puts the previous service back before the command ends. A plain `doctor` never repairs anything. No diagnostic command starts a physical scan.
 
 ## Remove
 

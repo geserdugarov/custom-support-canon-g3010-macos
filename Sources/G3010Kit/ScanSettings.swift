@@ -33,7 +33,7 @@ enum Paper: String, CaseIterable, Sendable {
 }
 
 /// eSCL coordinates are 1/300 inch, independent of the chosen output resolution.
-/// A pixel selection at 600 dpi has odd edges between them, so it keeps 1/600.
+/// A pixel selection keeps the units of its resolution, 1/150 or 1/600 inch.
 struct ScanRegion: Equatable, Sendable {
     var x = 0
     var y = 0
@@ -41,9 +41,18 @@ struct ScanRegion: Equatable, Sendable {
     let height: Int
     var unitsPerInch = 300
 
-    func validate() throws {
+    /// The nominal bed in units of the given size. It ends in the middle of
+    /// a unit of 1/150 inch, which is a pixel at 150 dpi. A client that rounds
+    /// the bed to whole pixels selects that pixel too, and the scanner's own
+    /// bed decides whether it is there. A whole pixel more is beyond the bed.
+    static func bed(unitsPerInch: Int) -> (width: Int, height: Int) {
         let bed = Paper.full.region
-        let (w, h) = (bed.width * unitsPerInch / 300, bed.height * unitsPerInch / 300)
+        func units(_ length: Int) -> Int { (length * unitsPerInch + 150) / 300 }
+        return (units(bed.width), units(bed.height))
+    }
+
+    func validate() throws {
+        let (w, h) = Self.bed(unitsPerInch: unitsPerInch)
         guard (1...w).contains(width), (1...h).contains(height),
             (0...(w - width)).contains(x), (0...(h - height)).contains(y)
         else { throw Problem("The requested scan region is outside the flatbed.") }

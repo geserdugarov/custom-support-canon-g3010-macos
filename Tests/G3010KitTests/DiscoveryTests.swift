@@ -12,18 +12,57 @@ final class DiscoveryTests: XCTestCase {
         let printer = try Bonjour.device(target: "PIXMA.local.", port: 515, txt: record)
         XCTAssertEqual(printer.host.description, "pixma.local")
         XCTAssertEqual(printer.uuid, uuid)
+        XCTAssertEqual(printer.printURI, Printer.serviceURI + "?uuid=\(uuid)")
         let fallback = try Bonjour.device(target: "pixma.local.", port: 515, txt: Data())
         XCTAssertEqual(fallback.printURI, "lpd://pixma.local/auto")
     }
 
-    func testCompactBonjourUUIDRoundTripsThroughCUPS() throws {
+    func testCompactBonjourUUIDReachesCUPSAsAdvertised() throws {
         let raw = "00112233445566778899AABBCCDDEEFF"
         let value = "uuid=" + raw
         let txt = Data([UInt8(value.utf8.count)]) + Data(value.utf8)
         let printer = try Bonjour.device(target: "printer.local", port: 515, txt: txt)
         XCTAssertEqual(printer.uuid?.uuidString, "00112233-4455-6677-8899-AABBCCDDEEFF")
-        XCTAssertTrue(printer.matches(Printer.serviceURI + "?uuid=" + raw))
-        XCTAssertNil(Printer.serviceUUID(String(repeating: "-", count: 32)))
+        // CUPS compares the UUID of the URI with the TXT record as text.
+        XCTAssertEqual(printer.printURI, Printer.serviceURI + "?uuid=" + raw)
+        XCTAssertTrue(printer.resolves(printer.printURI))
+        XCTAssertTrue(printer.resolves(Printer.serviceURI + "?uuid=" + raw.lowercased()))
+        // With separators the URI names the same printer, which CUPS does
+        // not find under it.
+        let separated = Printer.serviceURI + "?uuid=00112233-4455-6677-8899-aabbccddeeff"
+        XCTAssertTrue(printer.matches(separated))
+        XCTAssertFalse(printer.resolves(separated))
+        let other = try XCTUnwrap(ServiceID("00112233-4455-6677-8899-aabbccddeeff"))
+        let hyphenated = Printer(host: printer.host, id: other)
+        XCTAssertEqual(hyphenated.printURI, separated)
+        XCTAssertTrue(hyphenated.resolves(Printer.serviceURI + "?uuid=" + other.text.uppercased()))
+        XCTAssertTrue(hyphenated.matches(printer.printURI))
+        XCTAssertFalse(hyphenated.resolves(printer.printURI))
+        // The queue of either spelling selects the printer that Bonjour finds.
+        let queue = try QueueName()
+        for uri in [printer.printURI, separated] {
+            let info = QueueInfo(deviceURI: uri, location: QueueInfo.marker, shared: false, pendingJobs: 0)
+            XCTAssertTrue(info.managed)
+            let lookup = PrinterLookup(inspect: { _ in info }, discover: { printer })
+            XCTAssertEqual(try lookup.select(host: nil, queue: queue, named: true), printer)
+        }
+        // A UUID that the tool makes up is written the usual way.
+        let made = UUID()
+        XCTAssertEqual(ServiceID(made).text, made.uuidString.lowercased())
+        XCTAssertEqual(ServiceID(made.uuidString)?.uuid, made)
+        // Nothing else gets into a URI.
+        for bad in [
+            String(repeating: "-", count: 32), raw + "0", String(raw.dropLast()),
+            String(raw.dropLast()) + "g",
+            "0011223-34455-6677-8899-AABBCCDDEEFF", "00112233-4455-6677-8899AABBCCDDEEFF0",
+            "00112233-4455-6677-8899-AABBCCDDEEFF-", raw + "&x=1", "{" + other.text + "}", " " + raw, "",
+            "００１１２２３３445566778899AABBCCDDEEFF",
+        ] {
+            XCTAssertNil(ServiceID(bad), bad)
+            XCTAssertNil(Printer.serviceID(in: Printer.serviceURI + "?uuid=" + bad), bad)
+        }
+        XCTAssertEqual(try Options(["--uuid", raw], values: ["--uuid"]).serviceID, printer.id)
+        XCTAssertThrowsError(try Options(["--uuid", raw + "0"], values: ["--uuid"]).serviceID)
     }
 
     func testRejectUnexpectedService() throws {

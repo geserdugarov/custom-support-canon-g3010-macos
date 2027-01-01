@@ -48,7 +48,7 @@ final class AgentTests: XCTestCase {
                 return 0
             },
             checkPort: { XCTAssertFalse(self.loaded) },
-            waitUntilReady: { _ in if !self.ready { throw Problem("timeout") } },
+            waitUntilReady: { _, _ in if !self.ready { throw Problem("timeout") } },
             lock: ProcessLock("agent", in: home))
     }
 
@@ -129,7 +129,9 @@ final class AgentTests: XCTestCase {
             queryStatus = .some(status)
             operations = []
             let replacement = Bridge(host: try PrinterHost("new.local"), uuid: UUID())
-            for change in [{ try agent.install(replacement) }, agent.start, agent.stop, agent.uninstall] {
+            for change in [
+                { try agent.install(replacement) }, { try agent.start() }, agent.stop, agent.uninstall,
+            ] {
                 XCTAssertThrowsError(try change()) { XCTAssertTrue("\($0)".contains("state"), "\($0)") }
             }
             XCTAssertThrowsError(try agent.loaded())
@@ -156,8 +158,10 @@ final class AgentTests: XCTestCase {
         let replacement = Bridge(host: try PrinterHost("new.local"), uuid: UUID())
         var refused = 0
         // The first installation times out after another one was started.
-        first.waitUntilReady = { _ in
-            for change in [{ try second.install(replacement) }, second.start, second.stop, second.uninstall] {
+        first.waitUntilReady = { _, _ in
+            for change in [
+                { try second.install(replacement) }, { try second.start() }, second.stop, second.uninstall,
+            ] {
                 XCTAssertThrowsError(try change()) {
                     XCTAssertTrue("\($0)".contains("Another command"), "\($0)")
                     refused += 1
@@ -175,6 +179,131 @@ final class AgentTests: XCTestCase {
         XCTAssertTrue(loaded)
         XCTAssertEqual(try files.configuration(), replacement)
         XCTAssertEqual(try files.backupBinary(), Data("first version".utf8))
+    }
+
+    func testInterruptedInstallationIsTakenBackBeforeItEnds() throws {
+        var agent = agent()
+        try agent.install(bridge)
+        let original = try files.backupBinary()
+        try Data("other version".utf8).write(to: payload)
+        let replacement = Bridge(host: try PrinterHost("new.local"), uuid: UUID())
+        // The interrupt arrives while the new agent is awaited.
+        agent.waitUntilReady = { _, cancel in
+            XCTAssertEqual(try self.files.backupBinary(), Data("other version".utf8))
+            cancel.cancel()
+            try Agent.waitForBridge(UUID(), cancel: cancel)
+        }
+        for running in [true, false] {
+            loaded = running
+            for change in [
+                { try agent.install(replacement, cancel: $0) }, { _ = try agent.repair(cancel: $0) },
+            ] {
+                operations = []
+                XCTAssertThrowsError(try change(Cancellation())) {
+                    XCTAssertEqual($0 as? Problem, Problem("Interrupted before AirScan was ready."))
+                }
+                // The files and the state of the previous agent are back.
+                XCTAssertEqual(loaded, running)
+                XCTAssertEqual(try files.configuration(), bridge)
+                XCTAssertEqual(try files.backupBinary(), original)
+                XCTAssertEqual(operations.last, running ? "bootstrap" : "print")
+            }
+        }
+        // An earlier interrupt changes nothing, also where an agent is running.
+        let stop = Cancellation()
+        stop.cancel()
+        for running in [true, false] {
+            loaded = running
+            operations = []
+            XCTAssertThrowsError(try agent.install(replacement, cancel: stop)) {
+                XCTAssertEqual($0 as? Problem, Problem("Interrupted. The AirScan agent was not changed."))
+            }
+            XCTAssertThrowsError(try agent.repair(cancel: stop))
+            XCTAssertEqual(Set(operations), ["print"])
+            XCTAssertEqual(loaded, running)
+            XCTAssertEqual(try files.backupBinary(), original)
+        }
+        // A first installation that is interrupted leaves no agent, and a
+        // start unloads the agent that it loaded.
+        try agent.uninstall()
+        XCTAssertThrowsError(try agent.install(replacement, cancel: Cancellation()))
+        XCTAssertNil(try files.configuration())
+        XCTAssertFalse(loaded)
+        try self.agent().install(bridge)
+        try agent.stop()
+        agent.waitUntilReady = { _, cancel in
+            cancel.cancel()
+            try Agent.waitForBridge(UUID(), cancel: cancel)
+        }
+        XCTAssertThrowsError(try agent.start(cancel: Cancellation()))
+        XCTAssertFalse(loaded)
+        XCTAssertThrowsError(try agent.start(cancel: stop)) {
+            XCTAssertEqual($0 as? Problem, Problem("Interrupted. The AirScan agent was not started."))
+        }
+        XCTAssertEqual(try files.configuration(), bridge)
+    }
+
+    func testTerminationSignalDuringTheWaitRestoresThePreviousAgent() throws {
+        var agent = agent()
+        try agent.install(bridge)
+        let original = try files.backupBinary()
+        try Data("other version".utf8).write(to: payload)
+        let replacement = Bridge(host: try PrinterHost("new.local"), uuid: UUID())
+        for number in [SIGINT, SIGTERM] {
+            // The signal is recorded instead of ending the installer, which
+            // holds the only copy of the previous executable.
+            agent.waitUntilReady = { _, cancel in
+                kill(getpid(), number)
+                let deadline = Date() + 5
+                while !cancel.cancelled, Date() < deadline { usleep(10_000) }
+                try Agent.waitForBridge(UUID(), cancel: cancel)
+            }
+            let stop = Cancellation()
+            XCTAssertThrowsError(try withInterrupts(stop) { try agent.install(replacement, cancel: stop) }) {
+                XCTAssertEqual($0 as? Problem, Problem("Interrupted before AirScan was ready."))
+            }
+            XCTAssertTrue(stop.cancelled)
+            XCTAssertTrue(loaded)
+            XCTAssertEqual(try files.configuration(), bridge)
+            XCTAssertEqual(try files.backupBinary(), original)
+            // The lock is free again for the next command.
+            XCTAssertNoThrow(try self.agent().stop())
+            XCTAssertNoThrow(try self.agent().start())
+        }
+    }
+
+    func testRepairReadsTheSavedAgentUnderItsLock() throws {
+        var first = agent()
+        let second = agent()
+        XCTAssertThrowsError(try first.repair()) { XCTAssertTrue("\($0)".contains("not installed"), "\($0)") }
+        XCTAssertNil(try files.configuration())
+        try first.install(bridge)
+        // A repair installs the current executable for the saved printer.
+        try Data("other version".utf8).write(to: payload)
+        XCTAssertEqual(try first.repair(), bridge)
+        XCTAssertEqual(try files.backupBinary(), Data("other version".utf8))
+        XCTAssertTrue(loaded)
+        // It is refused while another command changes the agent, and then
+        // repairs what that command has saved.
+        let replacement = Bridge(host: try PrinterHost("new.local"), uuid: UUID())
+        var refused = false
+        first.waitUntilReady = { _, _ in
+            XCTAssertThrowsError(try second.repair()) {
+                XCTAssertTrue("\($0)".contains("Another command"), "\($0)")
+                refused = true
+            }
+        }
+        try first.install(replacement)
+        XCTAssertTrue(refused)
+        XCTAssertEqual(try second.repair(), replacement)
+        XCTAssertEqual(try files.configuration(), replacement)
+        // An agent that was removed meanwhile is not put back.
+        try first.uninstall()
+        operations = []
+        XCTAssertThrowsError(try second.repair())
+        XCTAssertNil(try files.configuration())
+        XCTAssertFalse(loaded)
+        XCTAssertTrue(operations.isEmpty)
     }
 
     func testFailedFirstInstallLeavesNoAgent() throws {
@@ -197,7 +326,7 @@ final class AgentTests: XCTestCase {
             XCTAssertFalse(self.loaded)
             try LoopbackServer.checkAvailable(port: port)
         }
-        agent.waitUntilReady = { _ in XCTFail("The foreground listener must prevent bootstrap") }
+        agent.waitUntilReady = { _, _ in XCTFail("The foreground listener must prevent bootstrap") }
         XCTAssertThrowsError(try agent.install(bridge))
         XCTAssertFalse(loaded)
         XCTAssertNil(try files.configuration())

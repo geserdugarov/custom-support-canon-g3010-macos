@@ -27,7 +27,7 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(Printer.lpdHost(in: Printer(host: host).printURI), host)
         XCTAssertNil(Printer.lpdHost(in: "lpd://printer.local/admin"))
         let uuid = UUID()
-        XCTAssertEqual(Printer.serviceID(in: Printer(host: host, uuid: uuid).printURI), uuid)
+        XCTAssertEqual(Printer.serviceID(in: Printer(host: host, uuid: uuid).printURI)?.uuid, uuid)
         XCTAssertNil(Printer.serviceID(in: "dnssd://other/?uuid=\(uuid)"))
     }
 

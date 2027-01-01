@@ -57,7 +57,9 @@ final class ServiceTests: XCTestCase {
             <pwg:ScanRegion><pwg:XOffset>3</pwg:XOffset><pwg:Width>1272</pwg:Width>
             <pwg:Height>1754</pwg:Height></pwg:ScanRegion>
             """)
-        XCTAssertEqual(try ESCL.settings(overview).region, ScanRegion(x: 6, width: 2544, height: 3508))
+        XCTAssertEqual(
+            try ESCL.settings(overview).region,
+            ScanRegion(x: 3, width: 1272, height: 1754, unitsPerInch: 150))
     }
 
     func testOddPixelRegionsAt600DpiKeepTheirEdgesUpToTheBedBoundary() throws {
@@ -80,7 +82,7 @@ final class ServiceTests: XCTestCase {
         XCTAssertThrowsError(try ESCL.settings(region(width: 5102)))
     }
 
-    func testBedRoundedToWholePixelsAt150DpiIsClippedToItsEdge() throws {
+    func testBedRoundedToWholePixelsAt150DpiKeepsItsLastPixel() throws {
         // The 2551 unit bed is 1275.5 pixels wide at 150 dpi, and 1754 long.
         func region(_ x: Int, _ width: Int, _ height: Int = 1754, dpi: Int = 150, units: String = "") throws
             -> ScanRegion
@@ -94,13 +96,16 @@ final class ServiceTests: XCTestCase {
                     """)
             ).region
         }
+        func grid(x: Int = 0, _ width: Int, _ height: Int = 1754) -> ScanRegion {
+            ScanRegion(x: x, width: width, height: height, unitsPerInch: 150)
+        }
         let pixels = "<pwg:ContentRegionUnits>escl:Pixels</pwg:ContentRegionUnits>"
         for units in ["", pixels] {
-            XCTAssertEqual(try region(0, 1276, units: units), Paper.full.region)
-            XCTAssertEqual(try region(0, 1275, units: units), ScanRegion(width: 2550, height: 3508))
-            // The last pixel is clipped wherever the selection starts.
-            XCTAssertEqual(try region(3, 1273, units: units), ScanRegion(x: 6, width: 2545, height: 3508))
-            XCTAssertEqual(try region(1275, 1, 1, units: units), ScanRegion(x: 2550, width: 1, height: 2))
+            // The selection stays in pixels, with the one that holds the edge.
+            XCTAssertEqual(try region(0, 1276, units: units), grid(1276))
+            XCTAssertEqual(try region(0, 1275, units: units), grid(1275))
+            XCTAssertEqual(try region(3, 1273, units: units), grid(x: 3, 1273))
+            XCTAssertEqual(try region(1275, 1, 1, units: units), grid(x: 1275, 1, 1))
             // A whole pixel more is beyond the bed, on either axis.
             XCTAssertThrowsError(try region(0, 1277, units: units))
             XCTAssertThrowsError(try region(1, 1276, units: units))
@@ -113,12 +118,54 @@ final class ServiceTests: XCTestCase {
         let units = "<pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>"
         XCTAssertEqual(try region(0, 2551, 3508, units: units), Paper.full.region)
         XCTAssertThrowsError(try region(0, 2552, 3508, units: units))
-        // The converter finds that bed 1276 pixels wide.
-        let settings = try ScanSettings(dpi: 150, format: .png, region: try region(0, 1276))
+        // The ticket reaches the far edge of that pixel, 8507 mils from the
+        // origin, on a scanner whose bed does.
+        func mils(_ width: Int, _ height: Int) -> ScanRegion {
+            ScanRegion(width: width, height: height, unitsPerInch: 1000)
+        }
+        let whole = try region(0, 1276)
+        XCTAssertEqual(try whole.wsd(on: Platen(width: 8600, height: 11700)), mils(8507, 11693))
+        XCTAssertEqual(try whole.wsd(on: Platen(width: 8504, height: 11693)), mils(8504, 11693))
+        XCTAssertEqual(try whole.wsd(on: Platen(width: 8500, height: 11680)), mils(8500, 11680))
+        XCTAssertEqual(try region(1275, 1, 1).wsd(on: Platen(width: 8600, height: 11700)).width, 7)
+        XCTAssertThrowsError(try region(1275, 1, 1).wsd(on: Platen(width: 8500, height: 11680)))
+        // The same edges in either unit are the same ticket.
+        XCTAssertEqual(
+            try region(3, 1272).wsd(on: Platen(width: 8500, height: 11680)),
+            try region(6, 2544, 3508, units: units).wsd(on: Platen(width: 8500, height: 11680)))
+        // Without a scanner the converter finds the bed 1276 pixels wide.
+        let settings = try ScanSettings(dpi: 150, format: .png, region: whole)
         let page = try ScanImage.convert(ScanFixtures.sample(width: 1276, height: 1754), settings: settings)
         let source = try XCTUnwrap(CGImageSourceCreateWithData(page as CFData, nil))
         let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
         XCTAssertEqual([image.width, image.height], [1276, 1754])
+    }
+
+    func testTicketWithBothRegionRepresentationsNeverScans() throws {
+        func region(_ width: Int, _ height: Int) -> String {
+            "<pwg:ScanRegion><pwg:Width>\(width)</pwg:Width><pwg:Height>\(height)</pwg:Height></pwg:ScanRegion>"
+        }
+        func wrapped(_ width: Int, _ height: Int) -> String {
+            "<pwg:ScanRegions>\(region(width, height))</pwg:ScanRegions>"
+        }
+        let size = ScanRegion(width: 600, height: 300)
+        XCTAssertEqual(try ESCL.settings(ScanFixtures.ticket(region(600, 300))).region, size)
+        XCTAssertEqual(try ESCL.settings(ScanFixtures.ticket(wrapped(600, 300))).region, size)
+        // The scanner would take one rectangle and the client mean the other.
+        let service = ScanService(uuid: UUID()) { _, _ in
+            XCTFail("Unexpected scan")
+            return Data()
+        }
+        for fields in [
+            wrapped(600, 300) + region(300, 600), region(300, 600) + wrapped(600, 300),
+            wrapped(600, 300) + region(600, 300), "<pwg:ScanRegions/>" + region(600, 300),
+            wrapped(600, 300) + "<pwg:ScanRegion/>", wrapped(600, 300) + wrapped(600, 300),
+            region(600, 300) + region(600, 300),
+        ] {
+            let request = BridgeRequest(
+                method: "POST", path: "/eSCL/ScanJobs", body: ScanFixtures.ticket(fields))
+            XCTAssertEqual(service.handle(request).status, 400, fields)
+        }
     }
 
     func testInvalidTicketsNeverScan() throws {

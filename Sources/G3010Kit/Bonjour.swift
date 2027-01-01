@@ -67,9 +67,9 @@ enum Bonjour {
         if let queue = values["rp"], !queue.isEmpty && queue != "auto" {
             throw Problem("Expected the auto print queue.")
         }
-        let uuid = values["uuid"].flatMap(Printer.serviceUUID)
-        if values["uuid"] != nil && uuid == nil { throw Problem("Invalid printer UUID.") }
-        return Printer(host: host, uuid: uuid)
+        let id = values["uuid"].flatMap { ServiceID($0) }
+        if values["uuid"] != nil && id == nil { throw Problem("Invalid printer UUID.") }
+        return Printer(host: host, id: id)
     }
 
     /// Resolve again at the start of each scan, then pin that address for all
@@ -114,9 +114,9 @@ struct PrinterLookup {
         // Scanning also works on machines without a print service.
         if let info = try? inspect(queue) {
             if let host = Printer.lpdHost(in: info.deviceURI) { return Printer(host: host) }
-            if let uuid = Printer.serviceID(in: info.deviceURI) {
+            if let id = Printer.serviceID(in: info.deviceURI) {
                 let printer = try discover()
-                guard printer.uuid == uuid else {
+                guard printer.uuid == id.uuid else {
                     throw Problem(
                         "Bonjour found a different printer than \(queue). Verify it or supply --host.")
                 }

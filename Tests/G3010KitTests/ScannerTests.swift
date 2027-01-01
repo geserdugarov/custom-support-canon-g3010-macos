@@ -83,6 +83,32 @@ final class ScannerTests: XCTestCase {
         XCTAssertEqual(page.height, 3204)
     }
 
+    func testLastPixelOfTheBedAt150DpiReachesThePageFromTheTicket() throws {
+        // Image Capture rounds the bed's 1275.5 pixels at 150 dpi to 1276.
+        let settings = try ESCL.settings(
+            Fixture.ticket(
+                """
+                <scan:XResolution>150</scan:XResolution><pwg:DocumentFormat>image/png</pwg:DocumentFormat>
+                <pwg:ScanRegion><pwg:Width>1276</pwg:Width><pwg:Height>1754</pwg:Height></pwg:ScanRegion>
+                """))
+        // The scanner returns every pixel that the region of its ticket touches.
+        device.retrieve = { Fixture.multipart(try Fixture.sample(width: 1276, height: 1754)) }
+        // The far edge of that pixel is 8507 mils from the origin. A bed of
+        // 216 mm still holds most of it, and one of 8500 mils none.
+        for (bed, width) in [(8600, 1276), (8507, 1276), (8504, 1276), (8503, 1275), (8500, 1275)] {
+            device.configuration = Fixture.configuration.replacingOccurrences(
+                of: "<Width>8500</Width><Height>11680</Height>",
+                with: "<Width>\(bed)</Width><Height>11700</Height>")
+            let image = try scanner.read(settings, cancel: Cancellation())
+            XCTAssertEqual(image.bedInMils?.width, bed)
+            XCTAssertEqual(
+                image.regionInMils, ScanRegion(width: min(bed, 8507), height: 11693, unitsPerInch: 1000))
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(try image.convert() as CFData, nil))
+            let page = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            XCTAssertEqual([page.width, page.height], [width, 1754], "\(bed)")
+        }
+    }
+
     func testSubstitutedOrInvalidResolutionCancelsBeforeRetrieval() throws {
         device.configuration = Fixture.configuration.replacingOccurrences(
             of: "</Heights>", with: "<Height>600</Height></Heights>")
@@ -321,6 +347,14 @@ final class ScannerTests: XCTestCase {
             XCTAssertEqual(image.announced, PixelSize(width: 300, height: 300))
             XCTAssertEqual(device.calls.last, "RetrieveImageRequest")
             XCTAssertEqual((try? image.convert()) != nil, accepted, "\(side)")
+        }
+        // A size that is announced and returned alike is still that of
+        // another resolution, which the raster states.
+        device.job = Fixture.job + information(size("600", "600"))
+        let doubled = try scanner.read(settings, cancel: Cancellation())
+        XCTAssertEqual(doubled.announced, PixelSize(width: 600, height: 600))
+        XCTAssertThrowsError(try doubled.convert()) {
+            XCTAssertTrue("\($0)".contains("600 dpi instead of the requested 300 dpi"), "\($0)")
         }
         // A reply without image information announces no size.
         device.job = Fixture.job

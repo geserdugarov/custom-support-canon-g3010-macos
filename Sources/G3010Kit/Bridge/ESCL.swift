@@ -25,6 +25,9 @@ enum ESCL {
             let format = ScanFormat.allCases.first(where: { $0.mime == mime })
         else { throw invalid }
 
+        // The scanner takes one region, wrapped or direct. Both at once are
+        // two selections, whichever of them would be scanned.
+        guard root["ScanRegions"] == nil || root["ScanRegion"] == nil else { throw invalid }
         let region: ScanRegion
         if root["ScanRegions"] != nil {
             let area = try root.required("ScanRegions").required("ScanRegion")
@@ -46,27 +49,18 @@ enum ESCL {
         case "Pixels", nil: scale = dpi
         default: throw invalid
         }
-        // A pixel is a whole number of 1/300 inch units except at 600 dpi.
-        // Keep those pixels, so an odd edge is only rounded for the printer.
-        let unit = max(300, scale)
+        // The rectangle keeps its own units, so each pixel edge reaches the
+        // scanner as it was requested. At 600 dpi an odd edge lies between
+        // units of 1/300 inch, and at 150 dpi the last pixel ends beyond the
+        // bed's 2551 of them.
         func value(_ name: String, fallback: Int? = nil) throws -> Int {
             let number = try area.number(name, fallback: fallback)
             guard number <= 10_000 else { throw invalid }
-            return number * unit / scale
+            return number
         }
-        // At 150 dpi the bed ends in the middle of a pixel. A client that
-        // rounds the bed to whole pixels, as the converter does, selects that
-        // pixel too. Clip its outer half. Any more is beyond the bed.
-        func length(_ name: String, from offset: Int, bed: Int) throws -> Int {
-            let size = try value(name)
-            let excess = offset + size - bed * unit / 300
-            return excess > 0 && 2 * excess * scale <= unit ? size - excess : size
-        }
-        let (x, y) = (try value("XOffset", fallback: 0), try value("YOffset", fallback: 0))
-        let bed = Paper.full.region
         return try ScanRegion(
-            x: x, y: y, width: length("Width", from: x, bed: bed.width),
-            height: length("Height", from: y, bed: bed.height), unitsPerInch: unit)
+            x: value("XOffset", fallback: 0), y: value("YOffset", fallback: 0), width: value("Width"),
+            height: value("Height"), unitsPerInch: scale)
     }
 
     static func capabilities(uuid: UUID) -> String {

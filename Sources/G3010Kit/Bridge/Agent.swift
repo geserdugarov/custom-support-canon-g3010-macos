@@ -8,7 +8,8 @@ struct Agent {
         try SystemCommand("/bin/launchctl", args).status(quiet: quiet)
     }
     var checkPort: () throws -> Void = { try LoopbackServer.checkAvailable() }
-    var waitUntilReady: (UUID) throws -> Void = Agent.waitForBridge
+    /// An interrupt that the token records ends the wait with an error.
+    var waitUntilReady: (UUID, Cancellation) throws -> Void = Agent.waitForBridge
     var lock = ProcessLock("agent")
     private var domain: String { "gui/\(geteuid())" }
     private var target: String { "\(domain)/\(AgentFiles.label)" }
@@ -34,9 +35,9 @@ struct Agent {
     /// An installation keeps the previous files, to restore them if the new
     /// agent does not start. Another change in between, from this or another
     /// process of the user, would be undone with them.
-    private func exclusive(_ change: () throws -> Void) throws {
+    private func exclusive<T>(_ change: () throws -> T) throws -> T {
         let busy = Problem("Another command is changing the AirScan agent. Try again when it is done.")
-        try lock.withLock(else: busy, change)
+        return try lock.withLock(else: busy, change)
     }
 
     static func responds(_ uuid: UUID, port: UInt16 = LoopbackServer.defaultPort) -> Bool {
@@ -51,9 +52,10 @@ struct Agent {
         return UUID(uuidString: id) == uuid
     }
 
-    static func waitForBridge(_ uuid: UUID) throws {
+    static func waitForBridge(_ uuid: UUID, cancel: Cancellation) throws {
         let deadline = DispatchTime.now() + 12
         while DispatchTime.now() < deadline {
+            if cancel.cancelled { throw Problem("Interrupted before AirScan was ready.") }
             if responds(uuid) { return }
             Thread.sleep(forTimeInterval: 0.25)
         }
@@ -85,9 +87,26 @@ struct Agent {
         return bridge
     }
 
-    func install(_ bridge: Bridge) throws { try exclusive { try replace(with: bridge) } }
+    /// The program stays until an installation is complete or taken back,
+    /// with the files it keeps to restore. An interrupt that `cancel` records
+    /// ends only the wait for the new agent, which then counts as not started.
+    func install(_ bridge: Bridge, cancel: Cancellation = Cancellation()) throws {
+        try exclusive { try replace(with: bridge, cancel: cancel) }
+    }
 
-    private func replace(with bridge: Bridge) throws {
+    /// Install the saved printer again with the current executable. The
+    /// configuration is read under the lock, so this neither puts back what
+    /// another command has replaced nor what it has removed.
+    @discardableResult
+    func repair(cancel: Cancellation = Cancellation()) throws -> Bridge {
+        try exclusive {
+            let saved = try requireInstalled()
+            try replace(with: saved, cancel: cancel)
+            return saved
+        }
+    }
+
+    private func replace(with bridge: Bridge, cancel: Cancellation) throws {
         let previous = try files.configuration()
         let backup = try files.backupBinary()
         let running = try loaded()
@@ -96,17 +115,20 @@ struct Agent {
             throw Problem("Cannot locate the g3010 executable.")
         }
         let payload = try Data(contentsOf: executable)
+        if cancel.cancelled { throw Problem("Interrupted. The AirScan agent was not changed.") }
         if running { try unload() }
         var replacingFiles = false
         do {
+            if cancel.cancelled { throw Problem("Interrupted before the AirScan agent was replaced.") }
             // A foreground bridge for the same printer can answer the UUID
             // probe. Check for a conflicting listener after bootout.
             try checkPort()
             replacingFiles = true
             try files.install(bridge, executable: payload)
             try bootstrap()
-            try waitUntilReady(bridge.uuid)
+            try waitUntilReady(bridge.uuid, cancel)
         } catch let original {
+            // The interrupt that ended the installation does not end this.
             do {
                 if replacingFiles {
                     try unload()
@@ -121,17 +143,22 @@ struct Agent {
         }
     }
 
-    func start() throws { try exclusive(launchInstalled) }
+    /// An interrupt that `cancel` records ends the wait for the agent, which
+    /// is unloaded again like one that did not get ready.
+    func start(cancel: Cancellation = Cancellation()) throws {
+        try exclusive { try launchInstalled(cancel: cancel) }
+    }
 
-    private func launchInstalled() throws {
+    private func launchInstalled(cancel: Cancellation) throws {
         let bridge = try requireInstalled()
         let running = try loaded()
         if !running {
+            if cancel.cancelled { throw Problem("Interrupted. The AirScan agent was not started.") }
             try checkPort()
             try bootstrap()
         }
         do {
-            try waitUntilReady(bridge.uuid)
+            try waitUntilReady(bridge.uuid, cancel)
         } catch let original {
             // KeepAlive would keep relaunching an agent that never got ready.
             // One that was already loaded is not this call's to stop.

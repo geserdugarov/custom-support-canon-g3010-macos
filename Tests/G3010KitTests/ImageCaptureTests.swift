@@ -11,14 +11,15 @@
             let name = "G3010 Test \(uuid.uuidString.prefix(12))"
             let stop = Cancellation()
             let service = ScanService(uuid: uuid) { settings, _ in
+                let units = settings.region.unitsPerInch
                 let data = try ScanFixtures.sample(
-                    width: settings.region.width * settings.dpi / 300,
-                    height: settings.region.height * settings.dpi / 300)
+                    width: settings.region.width * settings.dpi / units,
+                    height: settings.region.height * settings.dpi / units)
                 if settings.dpi == 300 {
                     XCTAssertEqual(settings.region, ScanRegion(x: 150, y: 150, width: 600, height: 300))
                 } else {
                     XCTAssertEqual(settings.dpi, 150)
-                    XCTAssertEqual(settings.region.height, 3508)
+                    XCTAssertEqual(settings.region.height * 300 / units, 3508)
                 }
                 return try ScanImage.convert(data, settings: settings)
             }

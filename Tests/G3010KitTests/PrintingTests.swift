@@ -48,9 +48,9 @@ final class PrintingTests: XCTestCase {
                 // An interrupt ends the tool that it is passed on to.
                 if cancel?.cancelled == true { throw Problem("\(step) stopped") }
                 if self.scheduler.failing.contains(step) { throw Problem("\(step) failed") }
-                if command.arguments.contains("-p") {
+                if let device = command.arguments.firstIndex(of: "-v") {
                     self.scheduler.installed = QueueInfo(
-                        deviceURI: self.printer.printURI, location: QueueInfo.marker,
+                        deviceURI: command.arguments[device + 1], location: QueueInfo.marker,
                         shared: false, pendingJobs: 0, accepting: true)
                 } else if tool == "cupsreject" {
                     self.scheduler.update(jobs: self.scheduler.lateJobs, accepting: false)
@@ -282,6 +282,132 @@ final class PrintingTests: XCTestCase {
         try tools.uninstall(queue: queue, confirmed: true, dryRun: false, cancel: stop)
         XCTAssertEqual(steps, ["cupsreject", "remove"])
         XCTAssertNil(scheduler.installed)
+    }
+
+    func testInterruptedSetupEndsItsToolAndStopsBeforeTheNextStep() throws {
+        let tools = mock()
+        func setUp() throws {
+            try tools.install(
+                printer, queue: queue, setDefault: true, test: true, dryRun: false, cancel: stop)
+        }
+        // While lpadmin awaits authorization it is stopped, and nothing follows.
+        scheduler.interrupt = ("lpadmin", false)
+        XCTAssertThrowsError(try setUp()) {
+            XCTAssertEqual(
+                $0 as? Problem, Problem("Interrupted during lpadmin. Inspect Lab_A before trying again."))
+        }
+        XCTAssertEqual(steps, ["lpadmin"])
+        XCTAssertNil(scheduler.installed)
+        // An earlier interrupt changes nothing.
+        scheduler.calls = []
+        XCTAssertThrowsError(try setUp()) {
+            XCTAssertEqual($0 as? Problem, Problem("Interrupted. Lab_A was not changed."))
+        }
+        XCTAssertTrue(scheduler.calls.isEmpty)
+        // One that arrives as the queue is set up leaves the optional steps.
+        stop = Cancellation()
+        scheduler.interrupt = ("lpadmin", true)
+        XCTAssertThrowsError(try setUp()) { XCTAssertTrue("\($0)".contains("Lab_A is set up"), "\($0)") }
+        XCTAssertEqual(steps, ["lpadmin"])
+        XCTAssertEqual(scheduler.installed?.pendingJobs, 0)
+        // The test page is stopped like the setup, and a failure that no
+        // interrupt caused is reported as it is.
+        stop = Cancellation()
+        scheduler.calls = []
+        scheduler.interrupt = ("lp", false)
+        XCTAssertThrowsError(try setUp()) {
+            XCTAssertTrue("\($0)".hasPrefix("Interrupted during lp."), "\($0)")
+        }
+        XCTAssertEqual(steps, ["lpadmin", "lpadmin", "lp"])
+        XCTAssertEqual(scheduler.installed?.pendingJobs, 0)
+        stop = Cancellation()
+        scheduler.interrupt = nil
+        scheduler.failing = ["lp"]
+        XCTAssertThrowsError(try setUp()) { XCTAssertEqual($0 as? Problem, Problem("lp failed")) }
+        // Without an interrupt every step runs with the same token.
+        scheduler.calls = []
+        scheduler.failing = []
+        try setUp()
+        XCTAssertEqual(steps, ["lpadmin", "lpadmin", "lp"])
+    }
+
+    func testQueueStaysLockedUntilAnInterruptedSetupToolHasEnded() throws {
+        var tools = mock()
+        let other = mock()
+        let busy = Problem("Another setup or removal of Lab_A is running. Try again when it is done.")
+        let execute = tools.execute
+        let (token, trapped) = (stop, locks.appendingPathComponent("trapped"))
+        var waited: TimeInterval = 0
+        // The tool ignores the signal that the interrupt passes on to it, as
+        // one that awaits authorization can. It ends half a second later.
+        tools.execute = { command, cancel in
+            XCTAssertThrowsError(
+                try other.install(
+                    self.printer, queue: self.queue, setDefault: false, test: false, dryRun: false)
+            ) { XCTAssertEqual($0 as? Problem, busy) }
+            DispatchQueue.global().async {
+                let deadline = Date() + 10
+                while !FileManager.default.fileExists(atPath: trapped.path), Date() < deadline {
+                    usleep(10_000)
+                }
+                token.cancel()
+            }
+            let started = Date()
+            let script = "trap '' TERM; : > \"$0\"; sleep 0.5"
+            try SystemCommand("/bin/sh", ["-c", script, trapped.path]).run(cancel: cancel)
+            waited = Date().timeIntervalSince(started)
+            XCTAssertTrue(token.cancelled)
+            try execute(command, nil)
+        }
+        XCTAssertThrowsError(
+            try tools.install(
+                printer, queue: queue, setDefault: true, test: true, dryRun: false, cancel: stop)
+        ) { XCTAssertTrue("\($0)".hasPrefix("Interrupted. Lab_A is set up"), "\($0)") }
+        // The setup was there for all of that time, with the queue's lock.
+        XCTAssertGreaterThanOrEqual(waited, 0.4)
+        XCTAssertEqual(steps, ["lpadmin"])
+        XCTAssertNoThrow(
+            try other.install(printer, queue: queue, setDefault: false, test: false, dryRun: false))
+    }
+
+    func testCompactServiceUUIDIsVerifiedAsCUPSResolvesIt() throws {
+        var tools = mock()
+        let raw = "00112233445566778899AABBCCDDEEFF"
+        let compact = Printer(host: try PrinterHost("printer.local"), id: try XCTUnwrap(ServiceID(raw)))
+        func setUp() throws {
+            try tools.install(compact, queue: queue, setDefault: true, test: false, dryRun: false)
+        }
+        try setUp()
+        XCTAssertEqual(scheduler.calls.first?.arguments[6], Printer.serviceURI + "?uuid=" + raw)
+        XCTAssertEqual(scheduler.installed?.deviceURI, Printer.serviceURI + "?uuid=" + raw)
+        XCTAssertEqual(steps, ["lpadmin", "lpadmin"])
+        // A queue that spells the UUID with separators is this printer's, and
+        // is set up again with the text that CUPS looks for.
+        let separated = Printer.serviceURI + "?uuid=00112233-4455-6677-8899-aabbccddeeff"
+        scheduler = Scheduler(
+            installed: QueueInfo(
+                deviceURI: separated, location: QueueInfo.marker, shared: false, pendingJobs: 0,
+                accepting: true))
+        try setUp()
+        XCTAssertEqual(scheduler.installed?.deviceURI, compact.printURI)
+        // A queue that CUPS cannot resolve is not verified, so nothing follows.
+        scheduler.calls = []
+        tools.inspect = { _ in
+            QueueInfo(deviceURI: separated, location: QueueInfo.marker, shared: false, pendingJobs: 0)
+        }
+        XCTAssertThrowsError(try setUp()) {
+            XCTAssertTrue("\($0)".contains("could not be verified"), "\($0)")
+        }
+        XCTAssertEqual(steps, ["lpadmin"])
+        // Another printer's queue is left alone under either spelling.
+        tools.inspect = { _ in
+            QueueInfo(
+                deviceURI: Printer.serviceURI + "?uuid=" + String(raw.reversed()), location: QueueInfo.marker,
+                shared: false, pendingJobs: 0)
+        }
+        scheduler.calls = []
+        XCTAssertThrowsError(try setUp()) { XCTAssertTrue("\($0)".contains("different printer"), "\($0)") }
+        XCTAssertTrue(scheduler.calls.isEmpty)
     }
 
     func testInterruptStopsARunningToolAndSignalsOnlyCancel() throws {

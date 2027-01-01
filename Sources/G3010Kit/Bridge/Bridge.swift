@@ -22,7 +22,7 @@ struct Bridge: Equatable {
         let options = try Options(args, values: Options.printer.union(["--uuid"]))
         let printer = try PrinterLookup().select(
             host: options.host, queue: options.queue, named: options["--queue"] != nil)
-        let uuid = try options.uuid
+        let uuid = try options.serviceID?.uuid
         let saved = previous?.host == printer.host ? previous?.uuid : nil
         return Bridge(host: printer.host, uuid: uuid ?? printer.uuid ?? saved ?? UUID())
     }
@@ -32,9 +32,12 @@ extension Bridge {
     static func command(_ args: [String]) throws {
         let agent = Agent()
         guard geteuid() != 0 else { throw Problem("Run g3010 bridge as the signed-in user, without sudo.") }
+        // An interrupt must not end this program while an agent that may not
+        // get ready is loaded, or before the files it replaced are back.
+        let stop = Cancellation()
         switch args {
         case ["start"]:
-            try agent.start()
+            try withInterrupts(stop) { try agent.start(cancel: stop) }
             print("AirScan is ready.")
         case ["stop"]:
             try agent.stop()
@@ -58,7 +61,7 @@ extension Bridge {
             case "run": try select(options).run()
             case "install":
                 let bridge = try select(options, previous: agent.files.configuration())
-                try agent.install(bridge)
+                try withInterrupts(stop) { try agent.install(bridge, cancel: stop) }
                 print("AirScan is ready for \(bridge.host) and will start at login.")
             default: throw Problem(Command.usage)
             }

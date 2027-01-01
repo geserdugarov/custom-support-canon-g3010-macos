@@ -38,10 +38,11 @@ struct Options {
         }
     }
 
-    var uuid: UUID? {
+    /// The UUID as the printer advertises it, with or without separators.
+    var serviceID: ServiceID? {
         get throws {
             guard let value = values["--uuid"] else { return nil }
-            guard let id = UUID(uuidString: value) else { throw Problem("Expected a valid --uuid.") }
+            guard let id = ServiceID(value) else { throw Problem("Expected a valid --uuid.") }
             return id
         }
     }

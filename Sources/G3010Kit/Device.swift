@@ -64,27 +64,67 @@ struct QueueName: Equatable, Sendable, CustomStringConvertible {
     }
 }
 
+/// The UUID of a printer's Bonjour service. Its value identifies the printer.
+/// CUPS finds the service of a device URI by the text instead: its resolver
+/// compares the URI's UUID with the TXT record as strings, regardless of case
+/// only. A TXT record may omit the separators, so keep the text as it came.
+struct ServiceID: Equatable, Sendable {
+    let uuid: UUID
+    let text: String
+
+    init(_ uuid: UUID) {
+        self.uuid = uuid
+        text = uuid.uuidString.lowercased()
+    }
+
+    /// Nothing but hexadecimal digits and the usual separators reaches a URI.
+    init?(_ raw: String) {
+        let groups = raw.split(separator: "-", omittingEmptySubsequences: false)
+        var digits = groups.joined()
+        guard groups.count == 1 || groups.map(\.count) == [8, 4, 4, 4, 12], digits.utf8.count == 32,
+            digits.allSatisfy({ $0.isASCII && $0.isHexDigit })
+        else { return nil }
+        for index in [20, 16, 12, 8] {
+            digits.insert("-", at: digits.index(digits.startIndex, offsetBy: index))
+        }
+        guard let uuid = UUID(uuidString: digits) else { return nil }
+        self.uuid = uuid
+        text = raw
+    }
+}
+
 struct Printer: Equatable, Sendable {
     static let model = "Canon G3010 series"
     static let serviceType = "_printer._tcp"
     static let serviceURI = "dnssd://Canon%20G3010%20series._printer._tcp.local./"
 
     let host: PrinterHost
-    let uuid: UUID?
+    let id: ServiceID?
+    var uuid: UUID? { id?.uuid }
 
-    init(host: PrinterHost, uuid: UUID? = nil) {
+    init(host: PrinterHost, id: ServiceID? = nil) {
         self.host = host
-        self.uuid = uuid
+        self.id = id
     }
 
+    init(host: PrinterHost, uuid: UUID) { self.init(host: host, id: ServiceID(uuid)) }
+
     var printURI: String {
-        if let uuid { return Self.serviceURI + "?uuid=" + uuid.uuidString.lowercased() }
+        if let id { return Self.serviceURI + "?uuid=" + id.text }
         return "lpd://\(host)/auto"
     }
 
+    /// The same printer, however the URI spells its UUID.
     func matches(_ uri: String) -> Bool {
-        if let uuid { return Self.serviceID(in: uri) == uuid }
+        if let id { return Self.serviceID(in: uri)?.uuid == id.uuid }
         return Self.lpdHost(in: uri) == host
+    }
+
+    /// Whether CUPS finds this printer under the URI, which takes the UUID
+    /// as the printer advertises it.
+    func resolves(_ uri: String) -> Bool {
+        guard let id else { return matches(uri) }
+        return Self.serviceID(in: uri)?.text.lowercased() == id.text.lowercased()
     }
 
     static func lpdHost(in uri: String) -> PrinterHost? {
@@ -92,21 +132,9 @@ struct Printer: Equatable, Sendable {
         return try? PrinterHost(String(uri.dropFirst(6).dropLast(5)))
     }
 
-    /// A printer TXT record may omit the UUID separators. Canonicalize it
-    /// once so CUPS and the scanner advertise the same identity.
-    static func serviceUUID(_ raw: String) -> UUID? {
-        if let id = UUID(uuidString: raw) { return id }
-        guard raw.utf8.count == 32, raw.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
-        var text = raw
-        for index in [20, 16, 12, 8] {
-            text.insert("-", at: text.index(text.startIndex, offsetBy: index))
-        }
-        return UUID(uuidString: text)
-    }
-
-    static func serviceID(in uri: String) -> UUID? {
+    static func serviceID(in uri: String) -> ServiceID? {
         let prefix = serviceURI + "?uuid="
         guard uri.hasPrefix(prefix) else { return nil }
-        return serviceUUID(String(uri.dropFirst(prefix.count)))
+        return ServiceID(String(uri.dropFirst(prefix.count)))
     }
 }

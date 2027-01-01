@@ -45,15 +45,22 @@ struct Printing {
         try lock.withLock(else: busy, work)
     }
 
-    func install(_ printer: Printer, queue: QueueName, setDefault: Bool, test: Bool, dryRun: Bool) throws {
+    /// An interrupt that `cancel` records ends the setup before its next
+    /// step, and the tool of the step that is running. The lock is held
+    /// until that tool has ended, so it changes nothing behind another setup.
+    func install(
+        _ printer: Printer, queue: QueueName, setDefault: Bool, test: Bool, dryRun: Bool,
+        cancel: Cancellation = Cancellation()
+    ) throws {
         try exclusive(queue, unless: dryRun) {
-            try setUp(printer, queue: queue, setDefault: setDefault, test: test, dryRun: dryRun)
+            try setUp(
+                printer, queue: queue, setDefault: setDefault, test: test, dryRun: dryRun, cancel: cancel)
         }
     }
 
-    private func setUp(_ printer: Printer, queue: QueueName, setDefault: Bool, test: Bool, dryRun: Bool)
-        throws
-    {
+    private func setUp(
+        _ printer: Printer, queue: QueueName, setDefault: Bool, test: Bool, dryRun: Bool, cancel: Cancellation
+    ) throws {
         let name = queue.description
         let options = Self.defaults.flatMap { ["-o", $0] }
         let configure = admin(
@@ -81,8 +88,18 @@ struct Printing {
         }
         guard driver else { throw Problem(dependency) }
         guard testReady else { throw Problem("Missing test page at \(CUPS.testPage).") }
-        try execute(configure, nil)
-        guard let actual = try inspect(queue), actual.managed, printer.matches(actual.deviceURI),
+        /// `state` is what the queue is like when the step has not begun.
+        func step(_ command: SystemCommand, before state: String) throws {
+            if cancel.cancelled { throw Problem("Interrupted. \(state)") }
+            do { try execute(command, cancel) } catch {
+                guard cancel.cancelled else { throw error }
+                let tool = URL(fileURLWithPath: command.path).lastPathComponent
+                throw Problem("Interrupted during \(tool). Inspect \(queue) before trying again.")
+            }
+        }
+        try step(configure, before: "\(queue) was not changed.")
+        // CUPS finds the printer by the UUID as the URI spells it.
+        guard let actual = try inspect(queue), actual.managed, printer.resolves(actual.deviceURI),
             actual.shared == false
         else {
             throw Problem(
@@ -90,10 +107,12 @@ struct Printing {
             )
         }
         report("Verified \(name) in CUPS.")
-        if setDefault { try execute(admin(["-d", name]), nil) }
+        if setDefault {
+            try step(admin(["-d", name]), before: "\(queue) is set up, but not as the default printer.")
+        }
         if test {
             let page = Self.local + ["-d", name] + options + [CUPS.testPage]
-            try execute(SystemCommand("/usr/bin/lp", page), nil)
+            try step(SystemCommand("/usr/bin/lp", page), before: "\(queue) is set up. No test page was sent.")
         }
     }
 

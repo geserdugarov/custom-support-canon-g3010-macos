@@ -1,0 +1,269 @@
+import Foundation
+
+/// A JPEG that lost the end of its image data can still close with the
+/// end-of-image marker, and Image I/O fills the rows it lacks with gray. Only
+/// the Huffman codes of a scan tell how many blocks it holds, so follow them
+/// through every block of the frame. No pixel is decoded, and the bits of a
+/// coefficient are skipped. This reads the sequential frames that a scanner
+/// writes as the page passes. Any other kind of frame is not accepted.
+extension RasterFile {
+    static func jpeg(_ file: UnsafeRawBufferPointer) -> Bool {
+        let bytes = file.bindMemory(to: UInt8.self)
+        guard let start = bytes.baseAddress, bytes.count >= 4, start[0] == 0xFF, start[1] == 0xD8 else {
+            return false
+        }
+        var data = JPEGReader(bytes: start, count: bytes.count, position: 2)
+        var frame: JPEGFrame?
+        var interval = 0
+        // Four tables for the first coefficient of a block and four for the
+        // others. Each has an entry for every 16 bits that can come next: the
+        // length of the code they start with and its value, or 0 for no code.
+        var codes = [UInt16](repeating: 0, count: 8 << 16)
+        return codes.withUnsafeMutableBufferPointer { codes in
+            guard let tables = codes.baseAddress else { return false }
+            while let marker = data.marker() {
+                switch marker {
+                case 0xD9:
+                    return data.position == bytes.count && frame?.isComplete == true
+                case 0xC0, 0xC1:
+                    guard frame == nil, let segment = data.segment(), let parsed = JPEGFrame(segment) else {
+                        return false
+                    }
+                    frame = parsed
+                case 0xC4:
+                    guard let segment = data.segment(), define(segment, in: tables) else { return false }
+                case 0xDD:
+                    guard let segment = data.segment(), segment.count == 2 else { return false }
+                    interval = Int(segment[0]) << 8 | Int(segment[1])
+                case 0xDA:
+                    guard let segment = data.segment(), let scan = frame?.scan(segment),
+                        data.follow(scan, codes: tables, interval: interval)
+                    else { return false }
+                // Progressive, lossless and arithmetic frames, a height that
+                // follows the scan, and markers that stand alone or in a scan.
+                case 0xC2, 0xC3, 0xC5...0xCF, 0xDC, 0xD0...0xD8, 0x01: return false
+                default: guard data.segment() != nil else { return false }
+                }
+            }
+            return false
+        }
+    }
+
+    /// Each table of a segment starts with its class and number. The count
+    /// of codes of each length from 1 to 16 bits and their values follow.
+    /// Codes of one length count up, and the next length goes on from there
+    /// with one more bit.
+    private static func define(_ segment: UnsafeBufferPointer<UInt8>, in tables: UnsafeMutablePointer<UInt16>)
+        -> Bool
+    {
+        var at = 0
+        while at < segment.count {
+            let (kind, number) = (Int(segment[at] >> 4), Int(segment[at] & 15))
+            guard kind <= 1, number <= 3, segment.count - at >= 17 else { return false }
+            let table = tables + ((kind * 4 + number) << 16)
+            table.initialize(repeating: 0, count: 1 << 16)
+            var (code, value) = (0, at + 17)
+            for length in 1...16 {
+                for _ in 0..<Int(segment[at + length]) {
+                    guard value < segment.count, code < (1 << length) else { return false }
+                    let entry = UInt16(length << 8) | UInt16(segment[value])
+                    let first = code << (16 - length)
+                    for slot in first..<(first + (1 << (16 - length))) { table[slot] = entry }
+                    code += 1
+                    value += 1
+                }
+                code <<= 1
+            }
+            at = value
+        }
+        return true
+    }
+}
+
+/// The blocks of one scan: for each of its components the two tables and
+/// how many blocks a unit holds, and the number of units.
+private struct JPEGScan {
+    struct Part {
+        let first: Int
+        let others: Int
+        let blocks: Int
+    }
+    var parts: [Part] = []
+    var units = 0
+}
+
+private struct JPEGFrame {
+    private struct Component {
+        let id: UInt8
+        let across: Int
+        let down: Int
+        var scanned = false
+    }
+    private let width: Int
+    private let height: Int
+    private var components: [Component]
+
+    /// The sample precision, the height and width in pixels and the number
+    /// of components, then the identifier, the two sampling factors and the
+    /// quantization table of each one.
+    init?(_ segment: UnsafeBufferPointer<UInt8>) {
+        guard segment.count >= 6, segment.count == 6 + 3 * Int(segment[5]) else { return nil }
+        height = Int(segment[1]) << 8 | Int(segment[2])
+        width = Int(segment[3]) << 8 | Int(segment[4])
+        components = (0..<Int(segment[5])).map {
+            let sampling = segment[7 + 3 * $0]
+            return Component(id: segment[6 + 3 * $0], across: Int(sampling >> 4), down: Int(sampling & 15))
+        }
+        guard width > 0, height > 0, (1...4).contains(components.count),
+            components.allSatisfy({ (1...4).contains($0.across) && (1...4).contains($0.down) }),
+            Set(components.map(\.id)).count == components.count
+        else { return nil }
+    }
+
+    /// A sequential frame holds each component in one scan.
+    var isComplete: Bool { components.allSatisfy(\.scanned) }
+
+    /// The number of components, then the identifier and the two tables of
+    /// each one, and three bytes that a sequential scan leaves at 0, 63 and 0.
+    mutating func scan(_ segment: UnsafeBufferPointer<UInt8>) -> JPEGScan? {
+        guard let count = segment.first.map(Int.init), segment.count == 4 + 2 * count,
+            (1...components.count).contains(count),
+            segment[1 + 2 * count] == 0, segment[2 + 2 * count] == 63, segment[3 + 2 * count] == 0
+        else { return nil }
+        func blocks(_ samples: Int, _ factor: Int) -> Int { (samples + 8 * factor - 1) / (8 * factor) }
+        let across = components.map(\.across).max() ?? 1
+        let down = components.map(\.down).max() ?? 1
+        // A unit holds a block of 8 × 8 samples for each sampling factor of
+        // every component, over the area of the largest ones.
+        var scan = JPEGScan(units: blocks(width, across) * blocks(height, down))
+        for item in 0..<count {
+            let tables = segment[2 + 2 * item]
+            guard let index = components.firstIndex(where: { $0.id == segment[1 + 2 * item] }),
+                !components[index].scanned, tables >> 4 <= 3, tables & 15 <= 3
+            else { return nil }
+            components[index].scanned = true
+            let component = components[index]
+            var part = component.across * component.down
+            if count == 1 {
+                // A scan of one component goes through its own blocks.
+                let columns = (width * component.across + across - 1) / across
+                let rows = (height * component.down + down - 1) / down
+                scan.units = blocks(columns, 1) * blocks(rows, 1)
+                part = 1
+            }
+            scan.parts.append(
+                JPEGScan.Part(
+                    first: Int(tables >> 4) << 16, others: (4 + Int(tables & 15)) << 16, blocks: part))
+        }
+        return scan
+    }
+}
+
+private struct JPEGReader {
+    let bytes: UnsafePointer<UInt8>
+    let count: Int
+    var position: Int
+    /// Bits of a scan that were read and not used yet, from the top down.
+    private var window: UInt64 = 0
+    private var bits = 0
+
+    init(bytes: UnsafePointer<UInt8>, count: Int, position: Int) {
+        self.bytes = bytes
+        self.count = count
+        self.position = position
+    }
+
+    /// The marker at this place, which any number of 0xFF bytes can precede.
+    mutating func marker() -> UInt8? {
+        guard position < count, bytes[position] == 0xFF else { return nil }
+        while position < count, bytes[position] == 0xFF { position += 1 }
+        guard position < count, bytes[position] != 0 else { return nil }
+        position += 1
+        return bytes[position - 1]
+    }
+
+    /// What follows a marker: a length of two bytes that counts itself, and
+    /// the segment.
+    mutating func segment() -> UnsafeBufferPointer<UInt8>? {
+        guard count - position >= 2 else { return nil }
+        let length = Int(bytes[position]) << 8 | Int(bytes[position + 1])
+        guard length >= 2, length <= count - position else { return nil }
+        defer { position += length }
+        return UnsafeBufferPointer(start: bytes + position + 2, count: length - 2)
+    }
+
+    /// Read whole bytes of a scan, up to the next marker. A zero follows
+    /// each 0xFF that is data.
+    private mutating func fill() {
+        while bits <= 56, position < count {
+            let byte = bytes[position]
+            if byte == 0xFF {
+                guard position + 1 < count, bytes[position + 1] == 0 else { return }
+                position += 1
+            }
+            position += 1
+            window |= UInt64(byte) << UInt64(56 - bits)
+            bits += 8
+        }
+    }
+
+    /// The scan has no more bits than its bytes before the next marker.
+    private mutating func skip(_ length: Int) -> Bool {
+        if bits < length { fill() }
+        guard bits >= length else { return false }
+        window <<= UInt64(length)
+        bits -= length
+        return true
+    }
+
+    private mutating func symbol(_ table: UnsafePointer<UInt16>) -> Int? {
+        if bits < 16 { fill() }
+        let entry = Int(table[Int(window >> 48)])
+        guard entry != 0, skip(entry >> 8) else { return nil }
+        return entry & 0xFF
+    }
+
+    /// Only the padding of the last byte is left, and a marker follows.
+    private mutating func ended() -> Bool {
+        guard bits < 8, count - position >= 2, bytes[position] == 0xFF, bytes[position + 1] != 0 else {
+            return false
+        }
+        (window, bits) = (0, 0)
+        return true
+    }
+
+    /// Go through the codes of every block of a scan. The code of the first
+    /// coefficient is the number of bits that follow it. Each further code
+    /// names a run of zero coefficients and the bits of the one after them.
+    /// Without such bits it stands for sixteen zeros, or ends the block. The
+    /// scan ends with its last block. Restart markers, numbered from 0 to 7
+    /// in turn, divide it into intervals of so many units.
+    mutating func follow(_ scan: JPEGScan, codes: UnsafePointer<UInt16>, interval: Int) -> Bool {
+        (window, bits) = (0, 0)
+        var number: UInt8 = 0
+        for unit in 0..<scan.units {
+            if interval > 0, unit > 0, unit % interval == 0 {
+                guard ended(), marker() == 0xD0 | number else { return false }
+                number = (number + 1) & 7
+            }
+            for part in scan.parts {
+                for _ in 0..<part.blocks {
+                    guard let size = symbol(codes + part.first), skip(size) else { return false }
+                    var index = 1
+                    while index < 64 {
+                        guard let code = symbol(codes + part.others) else { return false }
+                        if code & 15 == 0 {
+                            guard code >> 4 == 15 else { break }
+                            index += 16
+                        } else {
+                            index += (code >> 4) + 1
+                            guard skip(code & 15) else { return false }
+                        }
+                    }
+                    guard index <= 64 else { return false }
+                }
+            }
+        }
+        return ended()
+    }
+}

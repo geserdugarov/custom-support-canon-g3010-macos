@@ -2,6 +2,7 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 import XCTest
+import zlib
 
 @testable import G3010Kit
 
@@ -49,31 +50,146 @@ extension ScanFixtures {
         return output as Data
     }
 
-    /// An uncompressed TIFF as a scanner writes it: the directory, then the rows.
-    static func tiff(width: Int, height: Int, littleEndian: Bool) -> Data {
+    /// Pixels that no encoder can pack into a few bytes.
+    static func noise(width: Int, height: Int) throws -> Data {
+        let canvas = try XCTUnwrap(
+            CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        let pixels = try XCTUnwrap(canvas.data).assumingMemoryBound(to: UInt8.self)
+        var state: UInt32 = 2027
+        for index in 0..<(canvas.bytesPerRow * height) {
+            state = state &* 1_664_525 &+ 1_013_904_223
+            pixels[index] = UInt8(state >> 24)
+        }
+        let output = NSMutableData()
+        let target = try XCTUnwrap(
+            CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(target, try XCTUnwrap(canvas.makeImage()), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(target))
+        return output as Data
+    }
+
+    /// The same PNG with other image data. `change` gets the compressed rows
+    /// of all IDAT chunks, and each part it returns becomes a whole chunk.
+    static func png(_ file: Data, rows change: (Data) -> [Data]) -> Data {
+        let bytes = [UInt8](file)
+        func number(_ value: Int) -> [UInt8] { (0..<4).map { UInt8(value >> (24 - 8 * $0) & 0xFF) } }
+        func chunk(_ type: String, _ data: [UInt8]) -> [UInt8] {
+            let checked = Array(type.utf8) + data
+            return number(data.count) + checked + number(Int(crc32(0, checked, uInt(checked.count))))
+        }
+        var (output, rows, offset) = (Array(bytes[..<8]), [UInt8](), 8)
+        while offset + 12 <= bytes.count {
+            let length = bytes[offset..<(offset + 4)].reduce(0) { $0 << 8 | Int($1) }
+            let type = String(decoding: bytes[(offset + 4)..<(offset + 8)], as: UTF8.self)
+            let data = Array(bytes[(offset + 8)..<(offset + 8 + length)])
+            if type == "IDAT" {
+                rows += data
+            } else {
+                if type == "IEND" { output += change(Data(rows)).flatMap { chunk("IDAT", [UInt8]($0)) } }
+                output += chunk(type, data)
+            }
+            offset += 12 + length
+        }
+        return Data(output)
+    }
+
+    /// An uncompressed TIFF as a scanner writes it: the directory, its longer
+    /// values, then the image. `rows` are the rows that the one strip holds,
+    /// with a byte count to match. A `tile` is a square of that many pixels.
+    /// `planes` puts each of the three samples in a strip of its own.
+    static func tiff(
+        width: Int, height: Int, littleEndian: Bool, rows: Int? = nil, tile: Int? = nil, planes: Bool = false
+    ) -> Data {
         func bytes(_ value: Int, _ count: Int) -> [UInt8] {
             let big = (0..<count).map { UInt8(value >> (8 * (count - 1 - $0)) & 0xFF) }
             return littleEndian ? big.reversed() : big
         }
-        let rows = [UInt8](repeating: 128, count: 3 * width * height)
-        // Twelve entries end at byte 158. The longer values and the rows follow.
-        let (bits, density, strip) = (158, 164, 180)
-        // Tag, type (3 short, 4 long, 5 rational), count, and the value or where it is.
-        let entries = [
-            (256, 3, 1, width), (257, 3, 1, height), (258, 3, 3, bits), (259, 3, 1, 1), (262, 3, 1, 2),
-            (273, 4, 1, strip), (277, 3, 1, 3), (278, 3, 1, height), (279, 4, 1, rows.count),
-            (282, 5, 1, density), (283, 5, 1, density + 8), (296, 3, 1, 2),
+        // The size of each strip or tile in bytes.
+        let pieces: [Int]
+        if let tile {
+            let count = ((width + tile - 1) / tile) * ((height + tile - 1) / tile)
+            pieces = Array(repeating: 3 * tile * tile, count: count)
+        } else if planes {
+            pieces = Array(repeating: width * height, count: 3)
+        } else {
+            pieces = [3 * width * (rows ?? height)]
+        }
+        // Tag, type (3 short, 4 long, 5 rational) and values. The places of
+        // the image data are filled in below.
+        var entries: [(tag: Int, type: Int, values: [Int])] = [
+            (256, 3, [width]), (257, 3, [height]), (258, 3, [8, 8, 8]), (259, 3, [1]), (262, 3, [2]),
+            (277, 3, [3]), (282, 5, [300, 1]), (283, 5, [300, 1]), (296, 3, [2]),
         ]
+        if planes { entries.append((284, 3, [2])) }
+        if let tile {
+            entries += [(322, 3, [tile]), (323, 3, [tile]), (324, 4, pieces), (325, 4, pieces)]
+        } else {
+            entries += [(273, 4, pieces), (278, 3, [height]), (279, 4, pieces)]
+        }
+        entries.sort { $0.tag < $1.tag }
+        func size(_ entry: (tag: Int, type: Int, values: [Int])) -> Int {
+            entry.type == 5 ? 8 : (entry.type == 3 ? 2 : 4) * entry.values.count
+        }
+        let directory = 8 + 2 + 12 * entries.count + 4
+        var image = directory + entries.map(size).filter { $0 > 4 }.reduce(0, +)
+        for index in entries.indices where [273, 324].contains(entries[index].tag) {
+            entries[index].values = pieces.map { length in
+                defer { image += length }
+                return image
+            }
+        }
         var file = [UInt8](repeating: littleEndian ? 0x49 : 0x4D, count: 2) + bytes(42, 2) + bytes(8, 4)
         file += bytes(entries.count, 2)
-        for (tag, type, count, value) in entries {
-            file += bytes(tag, 2) + bytes(type, 2) + bytes(count, 4)
-            file += type == 3 && count == 1 ? bytes(value, 2) + [0, 0] : bytes(value, 4)
+        var longer: [UInt8] = []
+        for entry in entries {
+            let width = entry.type == 3 ? 2 : 4
+            let values = entry.values.flatMap { bytes($0, width) }
+            file +=
+                bytes(entry.tag, 2) + bytes(entry.type, 2)
+                + bytes(entry.type == 5 ? 1 : entry.values.count, 4)
+            if values.count > 4 {
+                file += bytes(directory + longer.count, 4)
+                longer += values
+            } else {
+                file += values + [UInt8](repeating: 0, count: 4 - values.count)
+            }
         }
-        file += bytes(0, 4) + [8, 8, 8].flatMap { bytes($0, 2) }
-        file += [300, 1, 300, 1].flatMap { bytes($0, 4) }
-        XCTAssertEqual(file.count, strip)
-        return Data(file + rows)
+        file += bytes(0, 4) + longer
+        return Data(file + [UInt8](repeating: 128, count: pieces.reduce(0, +)))
+    }
+
+    /// The values of a tag in the directory of a TIFF that Image I/O wrote,
+    /// and the file with some of them changed or only the first `count` left.
+    static func tiff(_ file: Data, tag: Int, count: Int? = nil, set changes: [Int: Int] = [:]) throws -> (
+        values: [Int], file: Data
+    ) {
+        var bytes = [UInt8](file)
+        let order = bytes[0] == 0x49 ? [3, 2, 1, 0] : [0, 1, 2, 3]
+        func number(_ at: Int, _ width: Int) -> Int {
+            order.filter { $0 < width }.reduce(0) { $0 << 8 | Int(bytes[at + $1]) }
+        }
+        func store(_ value: Int, at: Int, _ width: Int) {
+            for (index, place) in order.filter({ $0 < width }).enumerated() {
+                bytes[at + place] = UInt8(value >> (8 * (width - 1 - index)) & 0xFF)
+            }
+        }
+        let directory = number(4, 4)
+        let entry = try XCTUnwrap(
+            (0..<number(directory, 2)).map { directory + 2 + 12 * $0 }.first { number($0, 2) == tag })
+        let width = number(entry + 2, 2) == 3 ? 2 : 4
+        let values = number(entry + 4, 4)
+        let start = values * width > 4 ? number(entry + 8, 4) : entry + 8
+        let before = (0..<values).map { number(start + width * $0, width) }
+        for (index, value) in changes { store(value, at: start + width * index, width) }
+        // A shorter list of more than four bytes stays where it is.
+        if let count {
+            XCTAssertGreaterThan(count * width, 4)
+            store(count, at: entry + 4, 4)
+        }
+        return (before, Data(bytes))
     }
 }
 
@@ -424,6 +540,247 @@ final class OutputTests: XCTestCase {
         XCTAssertNoThrow(try ScanImage.convert(trailing, settings: target))
         for count in [trailing.count - 1, trailing.count - 4000, trailing.count / 2] {
             XCTAssertThrowsError(try ScanImage.convert(trailing.prefix(count), settings: target), "\(count)")
+        }
+    }
+
+    /// Every output format takes the reply, or none does.
+    private func assertConversion(
+        _ accepted: Bool, of reply: Data, _ width: Int = 300, _ height: Int = 300, _ note: String = "",
+        line: UInt = #line
+    ) throws {
+        for format in ScanFormat.allCases {
+            let target = try ScanFixtures.settings(width, height, format: format)
+            let result = try? ScanImage.convert(reply, settings: target)
+            XCTAssertEqual(result != nil, accepted, "\(note) \(format)", line: line)
+        }
+    }
+
+    /// Where the image data of a JPEG starts, after the header of its scan.
+    private func scanData(of jpeg: Data) throws -> Int {
+        let bytes = [UInt8](jpeg)
+        var at = 2
+        while at + 4 <= bytes.count, bytes[at] == 0xFF {
+            let length = Int(bytes[at + 2]) << 8 | Int(bytes[at + 3])
+            if bytes[at + 1] == 0xDA { return at + 2 + length }
+            at += 2 + length
+        }
+        throw Problem("The JPEG has no scan.")
+    }
+
+    func testJPEGThatEndsBeforeItsLastBlockIsRejectedForEveryOutput() throws {
+        // Image I/O reads image data that stops early as complete, with gray
+        // rows, when the end-of-image marker follows it.
+        let noise = try ScanFixtures.noise(width: 600, height: 600)
+        let jpeg = try ScanFixtures.encoded(noise, as: .jpeg)
+        let start = try scanData(of: jpeg)
+        XCTAssertGreaterThan(jpeg.count - start, 50_000)
+        let end = Data([0xFF, 0xD9])
+        try assertConversion(true, of: jpeg, 600, 600)
+        for keep in [start, start + 1, (start + jpeg.count) / 2, jpeg.count - 100, jpeg.count - 3] {
+            try assertConversion(false, of: jpeg.prefix(keep) + end, 600, 600, "\(keep)")
+        }
+        // The data can also stop at the end of a restart interval.
+        let bytes = [UInt8](jpeg)
+        let restart = try XCTUnwrap(
+            ((start + jpeg.count) / 2..<jpeg.count).first {
+                bytes[$0] == 0xFF && (0xD0...0xD7).contains(bytes[$0 + 1])
+            })
+        try assertConversion(false, of: jpeg.prefix(restart) + end, 600, 600)
+        // An interval that is missing in between leaves its number out.
+        let next = try XCTUnwrap(
+            (restart + 2..<jpeg.count).first { bytes[$0] == 0xFF && (0xD0...0xD7).contains(bytes[$0 + 1]) })
+        try assertConversion(false, of: jpeg.prefix(restart) + jpeg.suffix(from: next), 600, 600)
+        // Nothing but fill bytes lies between the last block and the marker,
+        // and nothing after it.
+        try assertConversion(true, of: jpeg.dropLast(2) + [0xFF] + end, 600, 600)
+        try assertConversion(false, of: jpeg.dropLast(2) + [0x5A, 0x5A] + end, 600, 600)
+        try assertConversion(false, of: jpeg + end, 600, 600)
+        try assertConversion(false, of: jpeg.prefix(start) + jpeg, 600, 600)
+    }
+
+    func testEveryKindOfSequentialJPEGIsFollowedToItsLastBlock() throws {
+        // Image I/O halves the color resolution below full quality, and a
+        // side that is no multiple of the block size ends in a partial block.
+        for (width, height) in [(600, 600), (601, 299), (17, 33), (1, 1), (8, 16)] {
+            let noise = try ScanFixtures.noise(width: width, height: height)
+            let gray = try ScanImage.convert(
+                noise, settings: ScanFixtures.settings(width, height, color: .gray, format: .png))
+            for (source, color) in [(noise, ScanColor.color), (gray, .gray)] {
+                for quality in [0.3, 0.97, 1.0] {
+                    let quality = [kCGImageDestinationLossyCompressionQuality: quality]
+                    let jpeg = try ScanFixtures.encoded(source, as: .jpeg, quality)
+                    let settings = try ScanFixtures.settings(width, height, color: color, format: .png)
+                    let note = "\(width) × \(height) \(color) \(quality)"
+                    XCTAssertNoThrow(try ScanImage.convert(jpeg, settings: settings), note)
+                    let cut = jpeg.dropLast(3) + [0xFF, 0xD9]
+                    XCTAssertThrowsError(try ScanImage.convert(cut, settings: settings), note)
+                }
+            }
+        }
+        // A progressive frame is not followed, so it is not accepted.
+        let progressive = [kCGImagePropertyJFIFDictionary: [kCGImagePropertyJFIFIsProgressive: true]]
+        let jpeg = try ScanFixtures.encoded(
+            ScanFixtures.noise(width: 300, height: 300), as: .jpeg, progressive)
+        XCTAssertNotNil(
+            CGImageSourceCreateWithData(jpeg as CFData, nil).flatMap {
+                CGImageSourceCreateImageAtIndex($0, 0, nil)
+            })
+        try assertConversion(false, of: jpeg)
+    }
+
+    func testPNGWithoutAllOfItsImageDataIsRejectedForEveryOutput() throws {
+        // Every chunk is whole and IEND closes the file, so Image I/O reads it
+        // as complete, with black rows for the image data that is not there.
+        let png = try ScanFixtures.noise(width: 300, height: 300)
+        var rows = Data()
+        let same = ScanFixtures.png(png) {
+            rows = $0
+            return [$0]
+        }
+        XCTAssertGreaterThan(rows.count, 100_000)
+        let half = rows.count / 2
+        try assertConversion(true, of: png)
+        try assertConversion(true, of: same)
+        try assertConversion(true, of: ScanFixtures.png(png) { [$0.prefix(half), $0.dropFirst(half)] })
+        try assertConversion(true, of: ScanFixtures.png(png) { [Data(), $0, Data()] })
+        let lacking: [(Data) -> [Data]] = [
+            // The last chunk of two, the end of the only one, and all of them.
+            { [$0.prefix(half)] }, { [$0.dropLast()] }, { [$0.dropLast(5)] }, { _ in [] }, { _ in [Data()] },
+            // The stream ends before the image data does.
+            { [$0, Data([0])] }, { [$0 + [0]] }, { [$0, $0] },
+        ]
+        for (index, change) in lacking.enumerated() {
+            try assertConversion(false, of: ScanFixtures.png(png, rows: change), 300, 300, "\(index)")
+        }
+        // A complete stream of another image has too few rows, or too many.
+        for height in [150, 299, 301, 600] {
+            var other = Data()
+            _ = ScanFixtures.png(try ScanFixtures.noise(width: 300, height: height)) {
+                other = $0
+                return [$0]
+            }
+            try assertConversion(false, of: ScanFixtures.png(png) { _ in [other] }, 300, 300, "\(height)")
+        }
+    }
+
+    func testRowsOfEveryKindOfPNGAreCounted() throws {
+        // An interlaced image holds seven passes, each with rows of its own.
+        let interlaced = [kCGImagePropertyPNGDictionary: [kCGImagePropertyPNGInterlaceType: 1]]
+        for (width, height) in [(300, 300), (301, 151), (5, 3), (3, 9), (1, 1), (2, 1), (1, 8), (9, 2)] {
+            let noise = try ScanFixtures.noise(width: width, height: height)
+            let gray = try ScanImage.convert(
+                noise, settings: ScanFixtures.settings(width, height, color: .gray, format: .png))
+            for (source, color) in [(noise, ScanColor.color), (gray, .gray)] {
+                for properties in [[:], interlaced] {
+                    let png = try ScanFixtures.encoded(source, as: .png, properties)
+                    XCTAssertEqual(png[28], properties.isEmpty ? 0 : 1)
+                    let settings = try ScanFixtures.settings(width, height, color: color, format: .tiff)
+                    let note = "\(width) × \(height) \(color) \(png[28])"
+                    XCTAssertNoThrow(try ScanImage.convert(png, settings: settings), note)
+                    let cut = ScanFixtures.png(png) { [$0.dropLast()] }
+                    XCTAssertThrowsError(try ScanImage.convert(cut, settings: settings), note)
+                }
+            }
+        }
+    }
+
+    func testUncompressedTIFFNeedsEveryRowOfEveryStrip() throws {
+        // The one strip holds fewer rows than the image has, and its byte
+        // count says so. Image I/O decodes the rest as black.
+        for littleEndian in [true, false] {
+            for rows in [150, 299, 0] {
+                let tiff = ScanFixtures.tiff(width: 300, height: 300, littleEndian: littleEndian, rows: rows)
+                try assertConversion(false, of: tiff, 300, 300, "\(rows)")
+            }
+            // Tiles, and a strip for each of the three samples, hold theirs.
+            let tiled = ScanFixtures.tiff(width: 300, height: 300, littleEndian: littleEndian, tile: 128)
+            try assertConversion(true, of: tiled)
+            try assertConversion(
+                false, of: ScanFixtures.tiff(tiled, tag: 325, set: [8: 3 * 128 * 128 - 1]).file)
+            try assertConversion(false, of: ScanFixtures.tiff(tiled, tag: 324, count: 8).file)
+            try assertConversion(false, of: ScanFixtures.tiff(tiled, tag: 325, count: 8).file)
+            try assertConversion(false, of: ScanFixtures.tiff(tiled, tag: 322, set: [0: 160]).file)
+            let planes = ScanFixtures.tiff(width: 300, height: 300, littleEndian: littleEndian, planes: true)
+            try assertConversion(true, of: planes)
+            try assertConversion(false, of: ScanFixtures.tiff(planes, tag: 279, set: [2: 300 * 300 - 1]).file)
+            try assertConversion(false, of: ScanFixtures.tiff(planes, tag: 279, count: 2).file)
+        }
+        // Image I/O writes several strips, the last with the remaining rows.
+        let tiff = try ScanFixtures.encoded(ScanFixtures.sample(width: 300, height: 300), as: .tiff)
+        let (lengths, _) = try ScanFixtures.tiff(tiff, tag: 279)
+        let (rows, _) = try ScanFixtures.tiff(tiff, tag: 278)
+        let last = lengths.count - 1
+        XCTAssertGreaterThan(last, 1)
+        XCTAssertEqual(lengths.reduce(0, +), 3 * 300 * 300)
+        XCTAssertEqual(lengths[last], 3 * 300 * (300 - rows[0] * last))
+        try assertConversion(true, of: tiff)
+        for (index, length) in [
+            (0, lengths[0] - 1), (1, lengths[1] - 900), (last, lengths[last] - 1), (last, 0),
+        ] {
+            let short = try ScanFixtures.tiff(tiff, tag: 279, set: [index: length]).file
+            try assertConversion(false, of: short, 300, 300, "\(index) \(length)")
+        }
+        // A strip may hold more than its rows, as long as the file does.
+        try assertConversion(true, of: ScanFixtures.tiff(tiff, tag: 279, set: [0: lengths[0] + 1]).file)
+        // Fewer strips, or longer ones of the same bytes, do not reach the end.
+        for tag in [273, 279] {
+            try assertConversion(
+                false, of: ScanFixtures.tiff(tiff, tag: tag, count: last).file, 300, 300, "\(tag)")
+        }
+        try assertConversion(false, of: ScanFixtures.tiff(tiff, tag: 278, set: [0: rows[0] + 1]).file)
+        try assertConversion(false, of: ScanFixtures.tiff(tiff, tag: 257, set: [0: 301]).file)
+        try assertConversion(false, of: ScanFixtures.tiff(tiff, tag: 256, set: [0: 301]).file)
+        // Compressed strips are as long as their directory says.
+        let packed = [kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: 5]]
+        let lzw = try ScanFixtures.encoded(ScanFixtures.noise(width: 300, height: 300), as: .tiff, packed)
+        XCTAssertEqual(try ScanFixtures.tiff(lzw, tag: 259).values, [5])
+        try assertConversion(true, of: lzw)
+        try assertConversion(false, of: lzw.dropLast())
+    }
+
+    func testOversizedReplyThatStatesAnotherDensityIsNotWholeMedia() throws {
+        // A one inch square at 300 dpi. 600 × 600 pixels fit the bed, where
+        // their top left quarter would pass for the page. They are also the
+        // square itself at 600 dpi.
+        let region = ScanRegion(width: 300, height: 300)
+        let settings = try ScanSettings(format: .png, region: region)
+        let ticket = try region.wsd(on: Platen(width: 8500, height: 11680))
+        func convert(_ side: Int, as type: UTType, density: (Int, Int)?, announced: Bool) throws -> [Int] {
+            var properties: [CFString: Any] = [:]
+            if let density {
+                properties = [kCGImagePropertyDPIWidth: density.0, kCGImagePropertyDPIHeight: density.1]
+            }
+            let reply = try ScanFixtures.encoded(
+                ScanFixtures.sample(width: side, height: side), as: type, properties)
+            let frame = ScanImage(
+                bytes: reply, settings: settings, regionInMils: ticket,
+                announced: announced ? PixelSize(width: side, height: side) : nil)
+            let converted = try frame.convert()
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(converted as CFData, nil))
+            let page = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            return [page.width, page.height]
+        }
+        for type in [UTType.jpeg, .png, .tiff] {
+            for announced in [true, false] {
+                // Whole media at the requested resolution is cropped.
+                for density in [nil, (300, 300)] as [(Int, Int)?] {
+                    XCTAssertEqual(
+                        try convert(600, as: type, density: density, announced: announced), [300, 300])
+                }
+                for density in [(600, 600), (600, 300), (300, 600), (150, 150), (72, 72), (304, 304)] {
+                    XCTAssertThrowsError(
+                        try convert(600, as: type, density: density, announced: announced),
+                        "\(type) \(density)"
+                    ) { XCTAssertTrue("\($0)".contains("dpi instead of the requested 300 dpi"), "\($0)") }
+                }
+                // A unit of dots per centimeter rounds the requested density.
+                XCTAssertNoThrow(try convert(600, as: type, density: (299, 301), announced: announced))
+                // A reply of the page's own size is the page, whatever it states.
+                XCTAssertEqual(
+                    try convert(300, as: type, density: (72, 72), announced: announced), [300, 300])
+                XCTAssertEqual(
+                    try convert(301, as: type, density: (600, 600), announced: announced), [300, 300])
+            }
         }
     }
 

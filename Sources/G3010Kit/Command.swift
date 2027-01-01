@@ -4,9 +4,10 @@ public enum Command {
     public static let driverURL = CUPS.driverURL
     public static let defaultQueue = QueueName.defaultName
     public static let version = "1.0.0"
-    public static func findPrinter() throws -> (host: String, id: UUID?) {
+    /// The UUID is the text that the printer advertises, which `--uuid` takes.
+    public static func findPrinter() throws -> (host: String, id: String?) {
         let printer = try Bonjour.discover()
-        return (printer.host.description, printer.uuid)
+        return (printer.host.description, printer.id?.text)
     }
 
     static let usage = """
@@ -52,14 +53,19 @@ public enum Command {
                 let queue = try options.queue
                 let printer: Printer
                 if let host = try options.host {
-                    printer = try Printer(host: host, uuid: options.uuid)
+                    printer = try Printer(host: host, id: options.serviceID)
                 } else {
                     guard options["--uuid"] == nil else { throw Problem("Pass --host with --uuid.") }
                     printer = try Bonjour.discover()
                 }
-                try Printing().install(
-                    printer, queue: queue, setDefault: options.has("--default"),
-                    test: options.has("--test"), dryRun: options.has("--dry-run"))
+                // An interrupt must not end this program before the CUPS tool
+                // that it started, which would go on without the queue's lock.
+                let stop = Cancellation()
+                try withInterrupts(stop) {
+                    try Printing().install(
+                        printer, queue: queue, setDefault: options.has("--default"),
+                        test: options.has("--test"), dryRun: options.has("--dry-run"), cancel: stop)
+                }
             case "uninstall":
                 let options = try Options(args, values: ["--queue"], flags: ["--yes", "--dry-run"])
                 let (queue, confirmed) = (try options.queue, options.has("--yes"))

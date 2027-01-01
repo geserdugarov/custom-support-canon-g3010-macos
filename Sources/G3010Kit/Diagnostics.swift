@@ -67,8 +67,15 @@ enum Diagnostics {
     }
 
     static func bridge(agent: Agent, repair: Bool) throws {
-        let saved = try agent.requireInstalled()
-        if repair { try agent.install(saved) }
+        let saved: Bridge
+        if repair {
+            // An interrupt ends the wait for the agent and not the repair
+            // before what it replaced is back.
+            let stop = Cancellation()
+            saved = try withInterrupts(stop) { try agent.repair(cancel: stop) }
+        } else {
+            saved = try agent.requireInstalled()
+        }
         let loaded = try agent.loaded()
         let ready = Agent.responds(saved.uuid)
         print("Login service \(loaded ? "loaded" : "stopped") · AirScan \(ready ? "ready" : "unavailable")")

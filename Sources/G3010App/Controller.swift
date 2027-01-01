@@ -27,7 +27,7 @@ final class Controller: ObservableObject {
     @Published var makeDefault = false
     @Published var testPage = false
 
-    private var found: (host: String, id: UUID?)?
+    private var found: (host: String, id: String?)?
     private var process: Process?
 
     // An empty field means the default queue shown as its placeholder.
@@ -45,7 +45,7 @@ final class Controller: ObservableObject {
 
     var identity: [String] {
         if host == found?.host, let uuid = found?.id {
-            return destination + ["--uuid", uuid.uuidString]
+            return destination + ["--uuid", uuid]
         }
         return destination
     }

@@ -72,7 +72,7 @@ extension WSScanner {
 }
 
 /// Keep network and filesystem cleanup out of POSIX signal handlers.
-func withInterrupts(_ token: Cancellation, run: () throws -> Void) rethrows {
+func withInterrupts<T>(_ token: Cancellation, run: () throws -> T) rethrows -> T {
     let signals = [SIGINT, SIGTERM]
     let sources = signals.map { number in
         signal(number, SIG_IGN)
@@ -85,5 +85,5 @@ func withInterrupts(_ token: Cancellation, run: () throws -> Void) rethrows {
         for source in sources { source.cancel() }
         for number in signals { signal(number, SIG_DFL) }
     }
-    try run()
+    return try run()
 }
