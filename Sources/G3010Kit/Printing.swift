@@ -134,7 +134,10 @@ struct Printing {
     /// `lpadmin -d` sets the default of the scheduler. A variable, the
     /// printer last used or an lpoptions file can name another printer to
     /// the user's programs ahead of it. The result says which one stays
-    /// their default and why, and is nil where the queue is. A default that
+    /// their default and why, and is nil where the queue is. A preference
+    /// can also name a printer that CUPS does not have. The library then
+    /// ends up with no printer, and no other one stays the default. The
+    /// result says so, and names the preference all the same. A default that
     /// cannot be read is not one that was set either.
     private func otherDefault(than queue: QueueName) -> String? {
         let chosen: DefaultPrinter
@@ -143,19 +146,23 @@ struct Printing {
         }
         // CUPS compares queue names without regard to case.
         if chosen.name?.lowercased() == queue.description.lowercased() { return nil }
-        let other = chosen.name.flatMap { $0.isEmpty ? nil : $0 } ?? "another printer"
-        let stays = "\(other) stays the default printer of this account."
+        let other = chosen.name.flatMap { $0.isEmpty ? nil : $0 }
+        let outcome =
+            other.map { "\($0) stays the default printer of this account." }
+            ?? "this account has no default printer."
+        let names = other == nil ? "names a printer that CUPS does not have," : "names it"
         switch chosen.source {
         case .scheduler:
             return "CUPS does not report it as the default printer that it accepted. "
                 + "Inspect the default in System Settings > Printers & Scanners."
         case .environment(let variable):
-            return "\(stays) The \(variable) environment variable names it ahead of the default of CUPS."
+            return "\(outcome) The \(variable) environment variable \(names) ahead of the default of CUPS."
         case .lastUsed:
-            return "\(stays) macOS prefers the printer last used on this network. "
+            let missing = other == nil ? ", which CUPS does not have" : ""
+            return "\(outcome) macOS prefers the printer last used on this network\(missing). "
                 + "Choose \(queue) as the default printer in System Settings > Printers & Scanners."
         case .options(let file):
-            return "\(stays) The Default line in \(file) names it ahead of the default of CUPS. "
+            return "\(outcome) The Default line in \(file) \(names) ahead of the default of CUPS. "
                 + "Run lpoptions -d \(queue) to change it."
         }
     }

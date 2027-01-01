@@ -22,6 +22,8 @@ struct ScanImage {
     /// The bed's length at 600 dpi, with room for a reported bed that is
     /// somewhat longer than the nominal one.
     static let longestSide = 7200
+    /// The bed's width at 600 dpi, with the same room.
+    static let widestSide = 5300
 
     static func convert(_ bytes: Data, settings: ScanSettings) throws -> Data {
         try ScanImage(bytes: bytes, settings: settings, regionInMils: nil).convert()
@@ -35,7 +37,7 @@ struct ScanImage {
             let kind = [UTType.jpeg, .tiff, .png].first(where: { $0.identifier == sourceType }),
             // Image I/O can report a complete image even when the file was
             // cut off before its end, and decode the rest as black.
-            RasterFile.isWhole(bytes, as: kind),
+            let held = RasterFile.samples(of: bytes, as: kind),
             CGImageSourceGetCount(source) == 1, CGImageSourceGetStatus(source) == .statusComplete,
             let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
             // No pixel is turned here, so the stored rows have to be upright.
@@ -43,7 +45,7 @@ struct ScanImage {
             properties[kCGImagePropertyOrientation].map({ $0 as? Int == 1 }) ?? true,
             let width = properties[kCGImagePropertyPixelWidth] as? Int,
             let height = properties[kCGImagePropertyPixelHeight] as? Int,
-            (1...5300).contains(width), (1...Self.longestSide).contains(height),
+            (1...Self.widestSide).contains(width), (1...Self.longestSide).contains(height),
             let image = CGImageSourceCreateImageAtIndex(
                 source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
             image.width == width, image.height == height,
@@ -57,9 +59,12 @@ struct ScanImage {
                     + "\(announced.width) × \(announced.height).")
         }
 
-        // A color scan needs its color channels. Nothing restores them.
+        // A color scan needs its color channels. Nothing restores them. The
+        // file has to hold them, and not the decoded image alone. Image I/O
+        // decodes a gray JPEG of twelve bits as red, green and blue.
         let space = image.colorSpace
-        guard settings.color == .gray || (space?.baseColorSpace ?? space)?.model == .rgb else {
+        let colored = held == .color && (space?.baseColorSpace ?? space)?.model == .rgb
+        guard settings.color == .gray || colored else {
             throw Problem("The scanner returned an image without color for a color scan.")
         }
         // The density that the raster states for itself, where it does.

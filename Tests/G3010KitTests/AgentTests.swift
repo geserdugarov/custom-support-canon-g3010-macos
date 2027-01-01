@@ -110,6 +110,10 @@ final class AgentTests: XCTestCase {
         for (file, mode) in [(files.binary, 0o700), (files.plist, 0o600), (files.support, 0o700)] {
             XCTAssertEqual(try fm.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int, mode)
         }
+        // One wait for an agent that stops outlasts the time that launchd
+        // gives it to exit, at five queries a second.
+        XCTAssertEqual(config["ExitTimeOut"] as? Int, AgentFiles.exitTimeout)
+        XCTAssertGreaterThan(Agent.stopQueries, 5 * AgentFiles.exitTimeout)
         try agent.stop()
         XCTAssertFalse(loaded)
         try agent.start()
@@ -426,13 +430,14 @@ final class AgentTests: XCTestCase {
             }
         }
         // An agent that launchctl did not stop is still loaded when the time
-        // to stop is up, and is not started a second time. One more query
-        // finds it where it was.
+        // to stop is up. That alone does not tell it from one that takes
+        // longer to stop, so it is awaited once more. It is still loaded
+        // after that wait, and is not started a second time.
         bootoutStatus = 5
         for change in changes {
             let refused = assertRestored("Cannot stop the AirScan agent.", change)
             XCTAssertEqual(refused.prefix(3), ["print", "print", "bootout"])
-            XCTAssertEqual(refused.count, 3 + Agent.stopQueries + 1)
+            XCTAssertEqual(refused.count, 3 + 2 * Agent.stopQueries)
             XCTAssertFalse(refused.contains("bootstrap"))
         }
     }
@@ -469,6 +474,14 @@ final class AgentTests: XCTestCase {
             XCTAssertEqual(operations, ["print", "bootout", "print", "print"], "\(status as Any)")
             XCTAssertFalse(loaded)
             try agent.start()
+            // An agent with a scan under way takes as long to stop as launchd
+            // lets it. One wait lasts longer than that.
+            lingering = 5 * AgentFiles.exitTimeout
+            operations = []
+            try agent.stop()
+            XCTAssertEqual(operations.count, 2 + 5 * AgentFiles.exitTimeout + 1, "\(status as Any)")
+            XCTAssertFalse(loaded)
+            try agent.start()
             // An update goes on from there, and starts the new agent.
             lingering = 1
             operations = []
@@ -494,6 +507,14 @@ final class AgentTests: XCTestCase {
                 let unread = assertRestored(unreadable, change)
                 XCTAssertEqual(unread.count, 3 + Agent.stopQueries + 3)
                 XCTAssertEqual(unread.suffix(3), ["print", "print", "bootstrap"])
+                // The agent takes longer to stop than the update waits for
+                // it, and every query of that wait still finds it. That does
+                // not tell that launchd refused the request. The agent is
+                // awaited again, and started once it is gone.
+                lingering = Agent.stopQueries + 2
+                let slow = assertRestored("Cannot stop the AirScan agent.", change)
+                XCTAssertEqual(slow.count, 3 + Agent.stopQueries + 4)
+                XCTAssertEqual(slow.suffix(4), ["print", "print", "print", "bootstrap"])
                 // No query tells it in either wait, and the error says so.
                 unreadableAfterRequest = .max
                 operations = []

@@ -2,6 +2,10 @@ import Foundation
 
 struct AgentFiles {
     static let label = "local.g3010.airscan"
+    /// The seconds that launchd gives the agent to exit once it is asked to
+    /// stop, before it kills it. The agent can need most of them: it lets
+    /// the requests that are under way finish for up to 25 seconds.
+    static let exitTimeout = 30
     var home = FileManager.default.homeDirectoryForCurrentUser
     var support: URL { home.appendingPathComponent("Library/Application Support/G3010") }
     var binary: URL { support.appendingPathComponent("g3010") }
@@ -16,7 +20,8 @@ struct AgentFiles {
                 bridge.uuid.uuidString,
             ],
             "LimitLoadToSessionType": "Aqua",
-            "RunAtLoad": true, "KeepAlive": true, "ThrottleInterval": 15, "ExitTimeOut": 30,
+            "RunAtLoad": true, "KeepAlive": true, "ThrottleInterval": 15,
+            "ExitTimeOut": Self.exitTimeout,
             "ProcessType": "Background",
         ]
     }

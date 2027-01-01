@@ -21,8 +21,11 @@ struct Agent {
     static let absent: Set<Int32> = [112, 113]
 
     /// How often launchd is asked whether an agent that it is stopping is
-    /// gone, a fifth of a second apart.
-    static let stopQueries = 60
+    /// gone, a fifth of a second apart. An agent that is stopping is loaded
+    /// for as long as launchd gives it to exit, which it can need while a
+    /// scan is under way. The queries go on for five seconds longer than
+    /// that, so one wait spans the whole time in which a stopped agent ends.
+    static let stopQueries = 5 * (AgentFiles.exitTimeout + 5)
 
     /// Any other failure of the query says nothing about the agent, which
     /// may be running. Nothing is changed on the strength of it.
@@ -87,30 +90,26 @@ struct Agent {
         /// launchd took the request. The agent is gone, or on its way out.
         case taken
         /// launchctl ended with an error or by a signal. launchd can have
-        /// taken the request all the same, and no query has told yet.
+        /// taken the request all the same, and no query has found the agent
+        /// gone yet. One that still finds it does not tell that it stays.
         case unconfirmed
-        /// launchctl ended like that, and the agent was still loaded when
-        /// the time to stop was up. It stays.
-        case refused
     }
 
     /// Stop the agent that a query has found, and wait until launchd holds
     /// none. launchd can take the request while launchctl ends with an error
     /// or by a signal. The agent is then loaded only until it has stopped,
     /// so one query that still finds it does not tell that it stays. It is
-    /// awaited like any agent that stops, and counts as one that could not
-    /// be stopped when the time for that is up. `note` learns how far the
-    /// request got, also where this ends with an error.
+    /// awaited like any agent that stops, and this ends with an error when
+    /// the time for that is up. Nothing has confirmed the request by then,
+    /// and nothing has shown that launchd refused it either. `note` learns
+    /// how far the request got, also where this ends with an error.
     private func bootout(_ note: (Stop) -> Void = { _ in }) throws {
         if try requestStop() {
             note(.taken)
             try awaitGone()
         } else {
             note(.unconfirmed)
-            guard try gone() else {
-                note(.refused)
-                throw Problem("Cannot stop the AirScan agent.")
-            }
+            guard try gone() else { throw Problem("Cannot stop the AirScan agent.") }
             note(.taken)
         }
     }
@@ -234,7 +233,8 @@ struct Agent {
                 // that finds it is therefore no reason to leave it. It is
                 // awaited again, and started once it is gone. Where launchctl
                 // did not say whether launchd took the request, the same
-                // wait tells. An agent that is still loaded at its end was
+                // wait tells, also after a first one that the agent outlasted.
+                // An agent that is still loaded at the end of this one was
                 // not stopped, and stays with its files, like one that
                 // nothing has asked launchd to stop.
                 switch stop {
@@ -243,7 +243,7 @@ struct Agent {
                     try bootstrap()
                 case .unconfirmed:
                     if try gone() { try bootstrap() }
-                case .refused, nil:
+                case nil:
                     if running, try !loaded() { try bootstrap() }
                 }
             } catch {

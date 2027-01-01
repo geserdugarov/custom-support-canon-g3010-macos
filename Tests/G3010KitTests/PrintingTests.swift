@@ -509,10 +509,35 @@ final class PrintingTests: XCTestCase {
         scheduler.preference = DefaultPrinter(name: "lab_a", source: .lastUsed)
         XCTAssertNoThrow(try setUp(test: true))
         XCTAssertEqual(lines.last, "Lab_A is the default printer.")
-        // A variable that names no printer leaves none to print to.
-        scheduler.preference = DefaultPrinter(name: "", source: .environment("PRINTER"))
-        XCTAssertThrowsError(try setUp()) {
-            XCTAssertTrue("\($0)".contains("another printer stays the default"), "\($0)")
+        // A preference that names a printer which CUPS does not have leaves
+        // none to print to. No other printer stays the default then. The
+        // error says so, and still names the preference behind it.
+        let lost: [(DefaultPrinter.Source, String)] = [
+            (
+                .environment("PRINTER"),
+                "The PRINTER environment variable names a printer that CUPS does not have, "
+                    + "ahead of the default of CUPS."
+            ),
+            (
+                .lastUsed,
+                "macOS prefers the printer last used on this network, which CUPS does not have. "
+                    + "Choose Lab_A as the default printer in System Settings > Printers & Scanners."
+            ),
+            (
+                .options("~/.cups/lpoptions"),
+                "The Default line in ~/.cups/lpoptions names a printer that CUPS does not have, "
+                    + "ahead of the default of CUPS. Run lpoptions -d Lab_A to change it."
+            ),
+        ]
+        for (source, advice) in lost {
+            for name in [nil, ""] {
+                scheduler.preference = DefaultPrinter(name: name, source: source)
+                XCTAssertThrowsError(try setUp(), "\(source)") {
+                    let expected = "Lab_A is set up, but this account has no default printer. \(advice)"
+                    XCTAssertEqual($0 as? Problem, Problem(expected))
+                }
+                XCTAssertEqual(scheduler.defaultQueue, "Lab_A")
+            }
         }
         // The scheduler reports another default than the one it accepted, or none.
         for name in ["Office", nil] {

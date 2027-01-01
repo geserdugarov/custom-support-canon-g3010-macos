@@ -432,6 +432,38 @@ final class ScannerTests: XCTestCase {
         }
     }
 
+    func testFeederOrSeveralImagesCancelBeforeRetrieval() throws {
+        // The ticket asks for one page from the glass, and one image is all
+        // that is retrieved.
+        let cases = [
+            ("<InputSource>Platen</InputSource><ImagesToTransfer>1</ImagesToTransfer>", true),
+            ("<InputSource> Platen\n</InputSource>", true), ("<ImagesToTransfer>1</ImagesToTransfer>", true),
+            // Zero stands for every page of the source, which is one on the glass.
+            ("<InputSource>Platen</InputSource><ImagesToTransfer>0</ImagesToTransfer>", true),
+            ("<ImagesToTransfer>0</ImagesToTransfer>", true),
+            // A feeder draws in pages that nobody asked for.
+            ("<InputSource>ADF</InputSource><ImagesToTransfer>5</ImagesToTransfer>", false),
+            ("<InputSource>ADF</InputSource>", false),
+            ("<InputSource>ADF</InputSource><ImagesToTransfer>1</ImagesToTransfer>", false),
+            ("<InputSource>ADF</InputSource><ImagesToTransfer>0</ImagesToTransfer>", false),
+            ("<InputSource>ADFDuplex</InputSource>", false), ("<InputSource>Film</InputSource>", false),
+            // More images than the one that is retrieved.
+            ("<InputSource>Platen</InputSource><ImagesToTransfer>5</ImagesToTransfer>", false),
+            ("<ImagesToTransfer>2</ImagesToTransfer>", false),
+            // Values that cannot be read are none to go on with.
+            ("<InputSource/>", false), ("<InputSource>platen</InputSource>", false),
+            ("<InputSource><x>Platen</x></InputSource>", false),
+            ("<InputSource>Platen</InputSource><InputSource>Platen</InputSource>", false),
+            ("<o:InputSource xmlns:o=\"urn:other\">Platen</o:InputSource>", false),
+            ("<ImagesToTransfer/>", false), ("<ImagesToTransfer>one</ImagesToTransfer>", false),
+            ("<ImagesToTransfer>-1</ImagesToTransfer>", false),
+            ("<ImagesToTransfer>1</ImagesToTransfer><ImagesToTransfer>1</ImagesToTransfer>", false),
+        ]
+        for (reported, accepted) in cases {
+            assertRetrieval(accepted, of: try ScanSettings(), document: reported)
+        }
+    }
+
     func testAnnouncedFrameReachesTheConverter() throws {
         // 7, 7, 333 and 333 mils in the ticket, in 340 mils of input media.
         let settings = try ScanSettings(
@@ -499,13 +531,24 @@ final class ScannerTests: XCTestCase {
         // A reply without image information announces no size.
         device.job = Fixture.job
         XCTAssertNil(try scanner.read(settings, cancel: Cancellation()).announced)
+        // The largest image that the converter takes is still retrieved.
+        device.calls = []
+        device.job = Fixture.job + information(size("5300", "7200"))
+        XCTAssertEqual(
+            try scanner.read(settings, cancel: Cancellation()).announced,
+            PixelSize(width: ScanImage.widestSide, height: ScanImage.longestSide))
+        XCTAssertEqual(device.calls.last, "RetrieveImageRequest")
         // Information that names no usable size ends the job before retrieval.
+        // So does a size that no page of the bed has, which the converter
+        // would refuse once it was scanned and sent.
         for unusable in [
             "<ImageInformation/>", information(""), information(size("300", "")),
             information("<PixelsPerLine>300</PixelsPerLine>"), information(size("0", "300")),
             information(size("300", "0")), information(size("-300", "300")), information(size("wide", "300")),
             information(size("300", "300") + size("300", "300")), announced + announced,
             information("<o:PixelsPerLine xmlns:o=\"urn:other\">300</o:PixelsPerLine>"),
+            information(size("9000", "13500")), information(size("5301", "300")),
+            information(size("300", "7201")), information(size("99999999999999999999", "300")),
         ] {
             device.calls = []
             device.job = Fixture.job + unusable

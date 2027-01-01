@@ -107,12 +107,19 @@ struct PixelSize: Equatable {
 
     /// WS-Scan asks for the size of the front side in every creation response.
     /// A reply without any image information announces no size to compare.
+    /// The converter takes no image that is larger than a page of the bed,
+    /// so a job that announces one is not scanned and sent to find that out.
     static func announced(in response: Element) throws -> PixelSize? {
         guard let information = try response.optional("ImageInformation") else { return nil }
         let front = try information.required("MediaFrontImageInfo")
         let size = PixelSize(
             width: try front.number("PixelsPerLine"), height: try front.number("NumberOfLines"))
         guard size.width > 0, size.height > 0 else { throw Problem("Invalid WS-Scan image size.") }
+        guard size.width <= ScanImage.widestSide, size.height <= ScanImage.longestSide else {
+            throw Problem(
+                "The scanner announced an image of \(size.width) × \(size.height) pixels, "
+                    + "which is larger than a page of the flatbed.")
+        }
         return size
     }
 }
@@ -140,6 +147,16 @@ struct WSTicket {
         }
         guard try final.number("Rotation", fallback: 0) == 0 else {
             throw Problem("The scanner rotated the page, which is unsupported.")
+        }
+        // The ticket asks for one page from the glass, and one image is all
+        // that is retrieved. A feeder would draw in pages that nobody asked
+        // for. Zero stands for every page of the source, which is one on the
+        // glass. Any other number than one is more than one page.
+        if final["InputSource"] != nil, try final.scalar("InputSource").text != "Platen" {
+            throw Problem("The scanner did not honor the flatbed as the source of the page.")
+        }
+        guard try final.number("ImagesToTransfer", fallback: 1) <= 1 else {
+            throw Problem("The scanner did not honor the request for a single page.")
         }
         let front = try final.required("MediaSides").required("MediaFront")
         let resolution = try front.required("Resolution")
@@ -279,11 +296,12 @@ struct ScannerProfile: Equatable {
               <w:JobInformation>Single page</w:JobInformation>
             </w:JobDescription>
             <w:DocumentParameters>
-              <w:Format>\(format)</w:Format><w:ImagesToTransfer>1</w:ImagesToTransfer>
+              <w:Format>\(format)</w:Format>
+              <w:ImagesToTransfer w:MustHonor="true">1</w:ImagesToTransfer>
               <w:InputSize><w:InputMediaSize>
                 <w:Width>\(r.x + r.width)</w:Width><w:Height>\(r.y + r.height)</w:Height>
               </w:InputMediaSize></w:InputSize>
-              <w:InputSource>Platen</w:InputSource>
+              <w:InputSource w:MustHonor="true">Platen</w:InputSource>
               <w:Scaling w:MustHonor="true">
                 <w:ScalingWidth>100</w:ScalingWidth><w:ScalingHeight>100</w:ScalingHeight>
               </w:Scaling>

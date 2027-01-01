@@ -6,13 +6,22 @@ import zlib
 /// decode the missing part as black or gray. Each raster type says where it
 /// ends, and how much image data its rows need.
 enum RasterFile {
-    static func isWhole(_ bytes: Data, as type: UTType) -> Bool {
+    /// What a pixel is made of, as the file itself says: gray alone, with or
+    /// without transparency, or colors. Image I/O decodes some gray files
+    /// with three channels, so the image that it returns does not tell.
+    enum Samples: Equatable { case gray, color }
+
+    static func isWhole(_ bytes: Data, as type: UTType) -> Bool { samples(of: bytes, as: type) != nil }
+
+    /// What the pixels of a whole file are made of. None for a file that is
+    /// not whole.
+    static func samples(of bytes: Data, as type: UTType) -> Samples? {
         bytes.withUnsafeBytes { file in
             switch type {
             case .jpeg: jpeg(file)
             case .png: png(file)
             case .tiff: tiff(file)
-            default: false
+            default: nil
             }
         }
     }
@@ -25,41 +34,45 @@ enum RasterFile {
     /// its length, type, data and a checksum of the type and data. The first
     /// one is the header, and the IDAT chunks together hold the rows. They
     /// follow each other with no other chunk in between. Image I/O reads the
-    /// rows of an IDAT chunk that comes after another chunk as black.
-    private static func png(_ file: UnsafeRawBufferPointer) -> Bool {
+    /// rows of an IDAT chunk that comes after another chunk as black. The
+    /// header gives the color type: 0 for gray and 4 for gray with
+    /// transparency. The other types are colors, also those of a table.
+    private static func png(_ file: UnsafeRawBufferPointer) -> Samples? {
         let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-        guard file.prefix(8).elementsEqual(signature) else { return false }
+        guard file.prefix(8).elementsEqual(signature) else { return nil }
         func number(_ at: Int) -> UInt32 { (0..<4).reduce(0) { $0 << 8 | UInt32(file[at + $1]) } }
         var offset = 8
         var lines: [(count: Int, bytes: Int)]?
+        var samples = Samples.gray
         var rows: [UnsafeRawBufferPointer] = []
         // Whether a chunk of another type has followed the image data.
         var closed = false
         while file.count - offset >= 12 {
             let length = Int(number(offset))
-            guard length <= file.count - offset - 12 else { return false }
+            guard length <= file.count - offset - 12 else { return nil }
             let end = offset + 8 + length
             let checked = UnsafeRawBufferPointer(rebasing: file[(offset + 4)..<end])
             let sum = crc32(0, checked.bindMemory(to: UInt8.self).baseAddress, uInt(checked.count))
-            guard sum == uLong(number(end)) else { return false }
+            guard sum == uLong(number(end)) else { return nil }
             let data = UnsafeRawBufferPointer(rebasing: checked.dropFirst(4))
             if offset == 8 {
                 guard checked.prefix(4).elementsEqual("IHDR".utf8), let described = scanlines(data) else {
-                    return false
+                    return nil
                 }
                 lines = described
+                samples = data[9] == 0 || data[9] == 4 ? .gray : .color
             } else if checked.prefix(4).elementsEqual("IDAT".utf8) {
-                guard !closed else { return false }
+                guard !closed else { return nil }
                 rows.append(data)
             } else if checked.prefix(4).elementsEqual("IEND".utf8) {
-                guard end + 4 == file.count, let lines else { return false }
-                return inflates(rows, to: lines)
+                guard end + 4 == file.count, let lines, inflates(rows, to: lines) else { return nil }
+                return samples
             } else {
                 closed = !rows.isEmpty
             }
             offset = end + 4
         }
-        return false
+        return nil
     }
 
     /// The scanlines that the rows of a PNG inflate to, from its header:
@@ -144,10 +157,14 @@ enum RasterFile {
     /// a known size, which each strip or tile has to hold. A strip or tile of
     /// JPEG data is a JPEG of its own and is followed like one, through every
     /// block of its rows. Its samples have the eight bits that the directory
-    /// gives them. No ticket asks for another compression, and nothing here
-    /// tells how many rows such data holds, so none is accepted.
-    private static func tiff(_ file: UnsafeRawBufferPointer) -> Bool {
-        guard file.count >= 8, file[0] == file[1], file[0] == 0x49 || file[0] == 0x4D else { return false }
+    /// gives them, and the sampling factors that go with what the directory
+    /// says they stand for. No ticket asks for another compression, and
+    /// nothing here tells how many rows such data holds, so none is accepted.
+    /// The directory says what the samples of a pixel stand for: 0 and 1 are
+    /// gray, and the other values colors. Image I/O decodes no TIFF that
+    /// leaves that out.
+    private static func tiff(_ file: UnsafeRawBufferPointer) -> Samples? {
+        guard file.count >= 8, file[0] == file[1], file[0] == 0x49 || file[0] == 0x4D else { return nil }
         let order = file[0] == 0x49 ? [3, 2, 1, 0] : [0, 1, 2, 3]
         func number(_ at: Int, bytes: Int = 4) -> Int? {
             guard at >= 0, at <= file.count - bytes else { return nil }
@@ -155,16 +172,19 @@ enum RasterFile {
         }
         guard number(2, bytes: 2) == 42, let directory = number(4),
             let count = number(directory, bytes: 2), directory + 6 + 12 * count <= file.count
-        else { return false }
+        else { return nil }
         let sizes = [1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8]
         // The size of the image, of a sample and of a pixel, and the layout.
         let (width, height, bits, compression, samples, planar) = (256, 257, 258, 259, 277, 284)
+        // What the samples of a pixel stand for, and how many samples of
+        // luminance there are across and down for one of each color difference.
+        let (photometric, subsampling) = (262, 530)
         // Where each strip or tile starts, how many bytes it holds and its size.
         let strips = (offsets: 273, lengths: 279, rows: 278)
         let tiles = (offsets: 324, lengths: 325, width: 322, rows: 323)
         let layout = [
-            width, height, bits, compression, samples, planar, strips.offsets, strips.lengths, strips.rows,
-            tiles.offsets, tiles.lengths, tiles.width, tiles.rows,
+            width, height, bits, compression, samples, planar, photometric, subsampling, strips.offsets,
+            strips.lengths, strips.rows, tiles.offsets, tiles.lengths, tiles.width, tiles.rows,
         ]
         var lists: [Int: [Int]] = [:]
         // A JPEG without a frame, whose tables the strips or tiles share.
@@ -173,20 +193,20 @@ enum RasterFile {
         for entry in (0..<count).map({ directory + 2 + 12 * $0 }) {
             guard let tag = number(entry, bytes: 2), let type = number(entry + 2, bytes: 2),
                 let values = number(entry + 4)
-            else { return false }
+            else { return nil }
             guard let size = sizes[type] else { continue }
             // A value of more than four bytes is stored elsewhere in the file.
             var start = entry + 8
             if values * size > 4 {
-                guard let pointer = number(start), values * size <= file.count - pointer else { return false }
+                guard let pointer = number(start), values * size <= file.count - pointer else { return nil }
                 start = pointer
             }
             if tag == jpegTables {
-                guard type == 7 else { return false }
+                guard type == 7 else { return nil }
                 tables = UnsafeRawBufferPointer(rebasing: file[start..<(start + values)])
             }
             guard layout.contains(tag) else { continue }
-            guard type == 3 || type == 4 else { return false }
+            guard type == 3 || type == 4 else { return nil }
             lists[tag] = (0..<values).compactMap { number(start + size * $0, bytes: size) }
         }
         let tiled = lists[strips.offsets] == nil
@@ -194,17 +214,17 @@ enum RasterFile {
             let lengths = lists[tiled ? tiles.lengths : strips.lengths],
             !offsets.isEmpty, offsets.count == lengths.count,
             zip(offsets, lengths).allSatisfy({ $0 <= file.count - $1 })
-        else { return false }
+        else { return nil }
 
         // The number of samples is checked before anything gets that size.
         let channels = lists[samples]?.first ?? 1
-        guard (1...16).contains(channels) else { return false }
+        guard (1...16).contains(channels) else { return nil }
         var depths = lists[bits] ?? [1]
         if depths.count == 1 { depths = Array(repeating: depths[0], count: channels) }
         guard let columns = lists[width]?.first, let lines = lists[height]?.first,
             side.contains(columns), side.contains(lines),
             depths.count == channels, depths.allSatisfy((1...64).contains)
-        else { return false }
+        else { return nil }
         // Separate planes hold one sample of each pixel, and each has its own
         // strips or tiles.
         let planes = lists[planar]?.first == 2 ? depths : [depths.reduce(0, +)]
@@ -212,13 +232,15 @@ enum RasterFile {
         // are in a plane. Only the last strip is shorter. A tile is padded.
         let across = tiled ? lists[tiles.width]?.first ?? 0 : columns
         let down = tiled ? lists[tiles.rows]?.first ?? 0 : min(lists[strips.rows]?.first ?? lines, lines)
-        guard side.contains(across), side.contains(down) else { return false }
+        guard side.contains(across), side.contains(down) else { return nil }
         let pieces = (tiled ? (columns + across - 1) / across : 1) * ((lines + down - 1) / down)
-        guard lengths.count >= planes.count * pieces else { return false }
+        guard lengths.count >= planes.count * pieces else { return nil }
         func rows(_ piece: Int) -> Int { tiled ? down : min(down, lines - piece * down) }
+        let meaning = lists[photometric]?.first
+        let whole: Bool
         switch lists[compression]?.first ?? 1 {
         case 1:
-            return planes.enumerated().allSatisfy { plane, depth in
+            whole = planes.enumerated().allSatisfy { plane, depth in
                 (0..<pieces).allSatisfy { piece in
                     lengths[plane * pieces + piece] >= rows(piece) * ((across * depth + 7) / 8)
                 }
@@ -229,21 +251,31 @@ enum RasterFile {
             // A plane for each sample is not read here. Image I/O decodes a
             // strip of deeper samples as black, also where the directory
             // gives the depth that the strip has.
-            guard planes.count == 1, depths.allSatisfy({ $0 == 8 }) else { return false }
+            guard planes.count == 1, depths.allSatisfy({ $0 == 8 }) else { return nil }
+            // The directory also says how the samples are laid out, which
+            // the frame of each JPEG repeats as its sampling factors. Only a
+            // luminance with two color differences, the value 6, has more
+            // samples than the other components: as many across and down as
+            // the directory gives, and two each way where it gives none.
+            // Every other kind of sample comes one for one. Image I/O reads a
+            // strip whose frame has other factors as black.
+            let sampling = meaning == 6 ? lists[subsampling] ?? [2, 2] : [1, 1]
             var shared = JPEGCodes()
-            if let tables, shared.follow(tables) != .tables { return false }
-            return (0..<pieces).allSatisfy { piece in
+            if let tables, shared.follow(tables) != .tables { return nil }
+            whole = (0..<pieces).allSatisfy { piece in
                 let data = file[offsets[piece]..<(offsets[piece] + lengths[piece])]
                 // Tables that one JPEG defines for itself are not the next one's.
                 var codes = shared
-                guard case .image(across, let tall, channels, 8) = codes.follow(.init(rebasing: data)) else {
-                    return false
-                }
+                guard
+                    case .image(across, let tall, channels, 8, sampling) = codes.follow(.init(rebasing: data))
+                else { return false }
                 // Some writers make the last strip as tall as the others. Its
                 // rows are all there, and Image I/O reads the ones it needs.
                 return tall == rows(piece) || (!tiled && piece == pieces - 1 && tall > rows(piece))
             }
-        default: return false
+        default: whole = false
         }
+        guard whole else { return nil }
+        return (meaning ?? 0) > 1 ? .color : .gray
     }
 }

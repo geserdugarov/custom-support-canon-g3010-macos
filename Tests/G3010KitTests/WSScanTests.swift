@@ -33,8 +33,11 @@ final class WSScanTests: XCTestCase {
         let job = try root.required("Body").required("CreateScanJobRequest").required("ScanTicket")
         let document = try job.required("DocumentParameters")
         XCTAssertEqual(document["Format"]?.text, "png")
+        // One page from the glass, which the scanner has to honor.
         XCTAssertEqual(document["InputSource"]?.text, "Platen")
+        XCTAssertEqual(document["InputSource"]?.attributes["w:MustHonor"], "true")
         XCTAssertEqual(document["ImagesToTransfer"]?.text, "1")
+        XCTAssertEqual(document["ImagesToTransfer"]?.attributes["w:MustHonor"], "true")
         let front = try document.required("MediaSides").required("MediaFront")
         XCTAssertEqual(front["ColorProcessing"]?.text, "Grayscale8")
         XCTAssertEqual(front["ColorProcessing"]?.attributes["w:MustHonor"], "true")

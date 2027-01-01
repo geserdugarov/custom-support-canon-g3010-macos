@@ -96,6 +96,54 @@ extension ScanFixtures {
         return Data(file + [0xFF, 0xD9])
     }
 
+    /// A JPEG of any size in one tone, in a baseline frame whose components
+    /// have the given sampling factors, a byte for the two of each. Every
+    /// component is at three quarters of its range. Its first block holds
+    /// that level, and each block after it the same again, which is no
+    /// difference. All of them use one set of tables, so the blocks can be
+    /// told apart by their number alone.
+    static func flatJPEG(width: Int, height: Int, sampling: [UInt8]) -> Data {
+        func segment(_ marker: UInt8, _ body: [UInt8]) -> [UInt8] {
+            [0xFF, marker, UInt8((body.count + 2) >> 8), UInt8((body.count + 2) & 0xFF)] + body
+        }
+        var file: [UInt8] = [0xFF, 0xD8]
+        file += segment(0xDB, [0] + [UInt8](repeating: 16, count: 64))
+        var frame = [8, height >> 8, height & 0xFF, width >> 8, width & 0xFF, sampling.count].map(UInt8.init)
+        for (index, factors) in sampling.enumerated() { frame += [UInt8(index + 1), factors, 0] }
+        file += segment(0xC0, frame)
+        // The code 0 for a first coefficient of no bits, and 10 for one of
+        // six. The one code of the other table ends the block.
+        file += segment(0xC4, [0x00, 1, 1] + [UInt8](repeating: 0, count: 14) + [0, 6])
+        file += segment(0xC4, [0x10, 1] + [UInt8](repeating: 0, count: 15) + [0])
+        file += segment(
+            0xDA, [UInt8(sampling.count)] + sampling.indices.flatMap { [UInt8($0 + 1), 0] } + [0, 63, 0])
+        // A unit holds a block for each sampling factor of every component,
+        // over the area of the largest ones. One component alone goes
+        // through its own blocks.
+        let across = sampling.map { Int($0 >> 4) }.max() ?? 1
+        let down = sampling.map { Int($0 & 15) }.max() ?? 1
+        let alone = sampling.count == 1
+        let units =
+            ((width + (alone ? 8 : 8 * across) - 1) / (alone ? 8 : 8 * across))
+            * ((height + (alone ? 8 : 8 * down) - 1) / (alone ? 8 : 8 * down))
+        var bits: [UInt8] = []
+        for unit in 0..<units {
+            for factors in sampling {
+                for block in 0..<(alone ? 1 : Int(factors >> 4) * Int(factors & 15)) {
+                    // The level 32, then the end of the block.
+                    bits += unit == 0 && block == 0 ? [1, 0, 1, 0, 0, 0, 0, 0, 0] : [0, 0]
+                }
+            }
+        }
+        // Ones fill the last byte.
+        bits += [UInt8](repeating: 1, count: (8 - bits.count % 8) % 8)
+        for start in stride(from: 0, to: bits.count, by: 8) {
+            let byte = bits[start..<(start + 8)].reduce(0) { $0 << 1 | $1 }
+            file += byte == 0xFF ? [0xFF, 0] : [byte]
+        }
+        return Data(file + [0xFF, 0xD9])
+    }
+
     /// The same PNG with other image data. `change` gets the compressed rows
     /// of all IDAT chunks, and each part it returns becomes a whole chunk.
     static func png(_ file: Data, rows change: (Data) -> [Data]) -> Data {
@@ -226,6 +274,28 @@ extension ScanFixtures {
         }
         file += bytes(0, 4) + longer
         return Data(file + [UInt8](repeating: 128, count: pieces.reduce(0, +)))
+    }
+
+    /// A TIFF whose one strip is the given JPEG. The directory says what its
+    /// samples stand for, how many of them a pixel has and, where it names
+    /// them, the sampling factors of the first.
+    static func tiff(
+        width: Int, height: Int, jpeg: Data, photometric: Int, samples: Int = 3, subsampling: [Int]? = nil
+    ) throws -> Data {
+        var file = tiff(width: width, height: height, littleEndian: true) { entries in
+            let changes = [
+                258: Array(repeating: 8, count: samples), 259: [7], 262: [photometric], 277: [samples],
+            ]
+            for index in entries.indices {
+                if let values = changes[entries[index].tag] { entries[index].values = values }
+            }
+            if let subsampling { entries.append((530, 3, subsampling)) }
+        }
+        // The strip has room for rows that are not compressed. The JPEG
+        // takes the start of it, and the directory counts no byte after it.
+        let offset = try tiff(file, tag: 273).values[0]
+        file.replaceSubrange(offset..<(offset + jpeg.count), with: jpeg)
+        return try tiff(file, tag: 279, set: [0: jpeg.count]).file
     }
 
     /// The values of a tag in the directory of a TIFF that Image I/O wrote,
@@ -539,15 +609,48 @@ final class OutputTests: XCTestCase {
 
     func testColorScanNeedsAnImageWithColorChannels() throws {
         let sample = try ScanFixtures.sample()
-        for source in [ScanFormat.png, .jpeg, .tiff] {
+        for (source, type) in [(ScanFormat.png, UTType.png), (.jpeg, .jpeg), (.tiff, .tiff)] {
             let gray = try ScanImage.convert(
                 sample, settings: ScanFixtures.settings(color: .gray, format: source))
+            // The file itself says what its pixels are made of.
+            XCTAssertEqual(RasterFile.samples(of: gray, as: type), .gray, "\(source)")
+            let colors = try ScanImage.convert(sample, settings: ScanFixtures.settings(format: source))
+            XCTAssertEqual(RasterFile.samples(of: colors, as: type), .color, "\(source)")
             for format in ScanFormat.allCases {
                 let color = try ScanFixtures.settings(format: format)
                 XCTAssertThrowsError(try ScanImage.convert(gray, settings: color), "\(source) \(format)")
                 let same = try ScanFixtures.settings(color: .gray, format: format)
                 XCTAssertNoThrow(try ScanImage.convert(gray, settings: same), "\(source) \(format)")
             }
+        }
+        // Image I/O can decode a gray file with three channels, as it does
+        // a JPEG whose one component has twelve bits. The file holds no
+        // color all the same, and is no page of a color scan.
+        let deep = ScanFixtures.flatJPEG(depth: 12, extended: true)
+        XCTAssertEqual(RasterFile.samples(of: deep, as: .jpeg), .gray)
+        let colorless = Problem("The scanner returned an image without color for a color scan.")
+        for format in ScanFormat.allCases {
+            let color = try ScanFixtures.settings(8, 8, format: format)
+            XCTAssertThrowsError(try ScanImage.convert(deep, settings: color), "\(format)") {
+                XCTAssertEqual($0 as? Problem, colorless)
+            }
+            let same = try ScanFixtures.settings(8, 8, color: .gray, format: format)
+            XCTAssertNoThrow(try ScanImage.convert(deep, settings: same), "\(format)")
+        }
+        // A color table holds colors, and gray with transparency none.
+        let header = Data([0, 0, 0, 1, 0, 0, 0, 1, 8])
+        for (kind, samples) in [(0, 1), (2, 3), (3, 1), (4, 2), (6, 4)] {
+            let rows = Data([0] + [UInt8](repeating: 0x80, count: samples))
+            var packed = [UInt8](repeating: 0, count: 64)
+            var length = uLong(packed.count)
+            XCTAssertEqual(compress(&packed, &length, [UInt8](rows), uLong(rows.count)), Z_OK)
+            var png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+            png += ScanFixtures.chunk("IHDR", [UInt8](header) + [UInt8(kind), 0, 0, 0])
+            if kind == 3 { png += ScanFixtures.chunk("PLTE", [0xC0, 0x40, 0x80]) }
+            png += ScanFixtures.chunk("IDAT", Array(packed[..<Int(length)]))
+            png += ScanFixtures.chunk("IEND", [])
+            let expected: RasterFile.Samples = kind == 0 || kind == 4 ? .gray : .color
+            XCTAssertEqual(RasterFile.samples(of: png, as: .png), expected, "color type \(kind)")
         }
     }
 
@@ -1187,6 +1290,156 @@ final class OutputTests: XCTestCase {
             XCTAssertFalse(RasterFile.isWhole(file, as: .tiff), "strip \(strip)")
             try assertConversion(false, of: file, 300, 900, "strip \(strip)")
         }
+    }
+
+    /// The darkest sample of a page, which is 0 where Image I/O decoded
+    /// rows as black.
+    private func darkest(_ page: Data) throws -> Int {
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(page as CFData, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let canvas = try XCTUnwrap(
+            CGContext(
+                data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        canvas.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let pixels = try XCTUnwrap(canvas.data).assumingMemoryBound(to: UInt8.self)
+        return (0..<(image.width * image.height)).reduce(255) { least, pixel in
+            min(least, Int(pixels[4 * pixel]), Int(pixels[4 * pixel + 1]), Int(pixels[4 * pixel + 2]))
+        }
+    }
+
+    /// A page in one tone is taken by every output and decoded as that tone,
+    /// or refused by all of them. `decoded` is nil for a file that only the
+    /// check of the file is asked about.
+    private func assertTone(
+        _ decoded: Bool?, whole: Bool, of reply: Data, as type: UTType, _ width: Int, _ height: Int,
+        color: ScanColor, _ note: String, line: UInt = #line
+    ) throws {
+        XCTAssertEqual(RasterFile.isWhole(reply, as: type), whole, note, line: line)
+        guard let decoded else { return }
+        for format in ScanFormat.allCases {
+            let target = try ScanFixtures.settings(width, height, color: color, format: format)
+            let page = try? ScanImage.convert(reply, settings: target)
+            XCTAssertEqual(page != nil, decoded, "\(note) \(format)", line: line)
+            if format == .png, let page { XCTAssertGreaterThan(try darkest(page), 30, note, line: line) }
+        }
+    }
+
+    func testSamplingFactorsOfAJPEGAreOnesThatImageIODecodes() throws {
+        // The frame gives each component two sampling factors, and the codes
+        // of a scan can be followed with any of them. Image I/O decodes the
+        // page where the first component has one or two samples each way
+        // for one of every other component. With the factors below it
+        // decodes a black page that it calls complete, or calls the page
+        // cut short.
+        let black: [[UInt8]] = [
+            [0x22, 0x22, 0x22], [0x44, 0x11, 0x11], [0x42, 0x21, 0x21], [0x33, 0x11, 0x11],
+        ]
+        let short: [[UInt8]] = [
+            [0x41, 0x11, 0x11], [0x21, 0x21, 0x21], [0x12, 0x12, 0x12], [0x11, 0x21, 0x11],
+            [0x11, 0x11, 0x22], [0x22, 0x21, 0x11], [0x31, 0x11, 0x11], [0x44], [0x33], [0x14],
+        ]
+        // Every decoder reads the first three of these and the gray one.
+        // The others are held to the check of the file alone.
+        let common: [[UInt8]] = [[0x11, 0x11, 0x11], [0x21, 0x11, 0x11], [0x22, 0x11, 0x11], [0x11]]
+        let rarer: [[UInt8]] = [[0x12, 0x11, 0x11], [0x21], [0x12], [0x22]]
+        // Whole units, and sides that end within one.
+        for (width, height) in [(64, 48), (61, 43), (8, 8)] {
+            for (factors, whole, decoded) in common.map({ ($0, true, true as Bool?) })
+                + rarer.map({ ($0, true, nil) }) + (black + short).map({ ($0, false, false) })
+            {
+                let jpeg = ScanFixtures.flatJPEG(width: width, height: height, sampling: factors)
+                let note = "\(factors.map { String($0, radix: 16) }) \(width) × \(height)"
+                try assertTone(
+                    decoded, whole: whole, of: jpeg, as: .jpeg, width, height,
+                    color: factors.count == 1 ? .gray : .color, note)
+                // The codes are followed to the last block with each of them.
+                XCTAssertFalse(RasterFile.isWhole(jpeg.dropLast(3) + [0xFF, 0xD9], as: .jpeg), note)
+            }
+        }
+    }
+
+    func testJPEGStripsOfATIFFHaveTheSamplingThatItsDirectoryGives() throws {
+        // Image I/O writes red, green and blue, each with one sample for a
+        // pixel. All three use the same tables, and 320 pixels are a whole
+        // number of units either way. The codes of a strip can therefore be
+        // followed with two samples across for each component as well.
+        // Image I/O decodes the rows of such a strip as black.
+        let packed = [kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: 7]]
+        let tiff = try ScanFixtures.encoded(ScanFixtures.noise(width: 320, height: 900), as: .tiff, packed)
+        try XCTSkipUnless(
+            try ScanFixtures.tiff(tiff, tag: 259).values == [7], "Image I/O wrote no JPEG strips here.")
+        let (offsets, _) = try ScanFixtures.tiff(tiff, tag: 273)
+        let (lengths, _) = try ScanFixtures.tiff(tiff, tag: 279)
+        XCTAssertGreaterThan(offsets.count, 2)
+        XCTAssertEqual(try ScanFixtures.tiff(tiff, tag: 262).values, [2])
+        try assertConversion(true, of: tiff, 320, 900)
+        for strip in [0, 1, offsets.count - 1] {
+            let frame = try segment(0xC0, of: Data(tiff[offsets[strip]..<(offsets[strip] + lengths[strip])]))
+            // The factors of the three components follow their identifiers.
+            let factors = (0..<3).map { offsets[strip] + frame.lowerBound + 11 + 3 * $0 }
+            XCTAssertEqual(factors.map { tiff[$0] }, [0x11, 0x11, 0x11])
+            var wide = tiff
+            for place in factors { wide[place] = 0x21 }
+            XCTAssertFalse(RasterFile.isWhole(wide, as: .tiff), "strip \(strip)")
+            try assertConversion(false, of: wide, 320, 900, "strip \(strip)")
+            // The first component alone has two, as a luminance can. The
+            // directory gives these samples no such layout, and the codes
+            // do not fit it either.
+            var first = tiff
+            first[factors[0]] = 0x21
+            try assertConversion(false, of: first, 320, 900, "first of strip \(strip)")
+        }
+
+        // One strip in one tone, whose codes fit the factors of its frame.
+        // What the directory says of the samples decides which factors its
+        // strips have. A luminance with two color differences, the value 6,
+        // has as many samples as the directory gives, and two each way
+        // where it gives none. Red, green and blue, 2, and gray, 0 or 1,
+        // come one for one, whatever the directory gives. Image I/O decodes
+        // a strip with other factors as black, in a page it calls complete.
+        let cases: [(photometric: Int, given: [Int]?, factors: [UInt8], whole: Bool)] = [
+            (6, [2, 2], [0x22, 0x11, 0x11], true), (6, nil, [0x22, 0x11, 0x11], true),
+            (6, [2, 1], [0x21, 0x11, 0x11], true), (6, [1, 2], [0x12, 0x11, 0x11], true),
+            (6, [1, 1], [0x11, 0x11, 0x11], true),
+            (6, [2, 2], [0x21, 0x11, 0x11], false), (6, [2, 2], [0x11, 0x11, 0x11], false),
+            (6, [2, 2], [0x12, 0x11, 0x11], false), (6, [1, 1], [0x22, 0x11, 0x11], false),
+            (6, [2, 1], [0x22, 0x11, 0x11], false), (6, [2, 1], [0x12, 0x11, 0x11], false),
+            (6, [1, 2], [0x21, 0x11, 0x11], false), (6, [1, 1], [0x21, 0x11, 0x11], false),
+            (6, nil, [0x21, 0x11, 0x11], false), (6, [2], [0x22, 0x11, 0x11], false),
+            (2, nil, [0x11, 0x11, 0x11], true), (2, [2, 2], [0x11, 0x11, 0x11], true),
+            (2, nil, [0x22, 0x11, 0x11], false), (2, [2, 2], [0x22, 0x11, 0x11], false),
+            (2, nil, [0x21, 0x11, 0x11], false), (2, [1, 2], [0x12, 0x11, 0x11], false),
+            (1, nil, [0x11], true), (0, nil, [0x11], true), (1, [2, 2], [0x11], true),
+            (1, nil, [0x22], false), (1, [2, 2], [0x22], false), (1, nil, [0x21], false),
+            (0, nil, [0x12], false),
+        ]
+        for (photometric, given, factors, whole) in cases {
+            let jpeg = ScanFixtures.flatJPEG(width: 64, height: 48, sampling: factors)
+            XCTAssertTrue(RasterFile.isWhole(jpeg, as: .jpeg))
+            let file = try ScanFixtures.tiff(
+                width: 64, height: 48, jpeg: jpeg, photometric: photometric, samples: factors.count,
+                subsampling: given)
+            let note = "\(photometric) \(given ?? []) \(factors.map { String($0, radix: 16) })"
+            // Two samples down and one across are held to the check alone.
+            try assertTone(
+                whole && factors[0] == 0x12 ? nil : whole, whole: whole, of: file, as: .tiff, 64, 48,
+                color: factors.count == 1 ? .gray : .color, note)
+            if whole {
+                XCTAssertEqual(
+                    RasterFile.samples(of: file, as: .tiff), photometric > 1 ? .color : .gray, note)
+            }
+        }
+        // Without its factors in the directory, a luminance with color
+        // differences has two samples each way. Image I/O takes the factors
+        // of the first strip instead, which a reader of the directory alone
+        // does not know. Such a strip is not taken here.
+        let even = try ScanFixtures.tiff(
+            width: 64, height: 48,
+            jpeg: ScanFixtures.flatJPEG(width: 64, height: 48, sampling: [0x11, 0x11, 0x11]),
+            photometric: 6)
+        try assertConversion(false, of: even, 64, 48, "no factors in the directory")
     }
 
     func testPNGWithoutAllOfItsImageDataIsRejectedForEveryOutput() throws {

@@ -12,21 +12,31 @@ import Foundation
 /// strips as black too, whether the scan uses the codes in question or not.
 /// The frame states how many bits a sample has, which nothing in the codes
 /// repeats. With a number that its kind of frame does not allow, Image I/O
-/// decodes a black or a gray page. This reads the sequential frames that a
-/// scanner writes as the page passes. Any other kind of frame is not accepted.
+/// decodes a black or a gray page. The frame also gives each component two
+/// sampling factors, for the samples it has across and down where another
+/// component has one. The codes can be followed with any factors. Image I/O
+/// decodes the frames whose first component has one or two samples each way
+/// for one of every other component. With other factors it decodes a black
+/// page that it calls complete, or a page that it calls cut short. This reads
+/// the sequential frames that a scanner writes as the page passes. Any other
+/// kind of frame is not accepted.
 extension RasterFile {
-    static func jpeg(_ file: UnsafeRawBufferPointer) -> Bool {
+    /// Three components are a luminance with two color differences, or red,
+    /// green and blue. Image I/O takes four for the inks of a print, and
+    /// decodes no image of two.
+    static func jpeg(_ file: UnsafeRawBufferPointer) -> Samples? {
         var codes = JPEGCodes()
-        if case .image = codes.follow(file) { return true }
-        return false
+        guard case .image(_, _, let components, _, _) = codes.follow(file) else { return nil }
+        return components >= 3 ? .color : .gray
     }
 }
 
 /// What a JPEG holds from its first marker to its last: an image of one
 /// frame, with so many bits in each sample, or only tables for the images
-/// that come after it.
+/// that come after it. `sampling` is how many samples the first component
+/// has across and down for one of each other component.
 enum JPEGContent: Equatable {
-    case image(width: Int, height: Int, components: Int, depth: Int)
+    case image(width: Int, height: Int, components: Int, depth: Int, sampling: [Int])
     case tables
 }
 
@@ -172,7 +182,9 @@ private struct JPEGFrame {
     /// The sample precision, the height and width in pixels and the number
     /// of components, then the identifier, the two sampling factors and the
     /// quantization table of each one. A sample of a baseline frame has
-    /// eight bits, and one of an `extended` frame eight or twelve.
+    /// eight bits, and one of an `extended` frame eight or twelve. The first
+    /// component has one or two samples across and down for one of each
+    /// other component, which are the factors that Image I/O decodes.
     init?(_ segment: UnsafeBufferPointer<UInt8>, extended: Bool) {
         guard segment.count >= 6, segment.count == 6 + 3 * Int(segment[5]) else { return nil }
         depth = Int(segment[0])
@@ -185,8 +197,9 @@ private struct JPEGFrame {
                 id: segment[6 + 3 * $0], across: Int(sampling >> 4), down: Int(sampling & 15),
                 table: segment[8 + 3 * $0])
         }
-        guard width > 0, height > 0, (1...4).contains(components.count),
-            components.allSatisfy({ (1...4).contains($0.across) && (1...4).contains($0.down) }),
+        guard width > 0, height > 0, let first = components.first, components.count <= 4,
+            (1...2).contains(first.across), (1...2).contains(first.down),
+            components.dropFirst().allSatisfy({ $0.across == 1 && $0.down == 1 }),
             Set(components.map(\.id)).count == components.count
         else { return nil }
     }
@@ -195,7 +208,9 @@ private struct JPEGFrame {
     var isComplete: Bool { components.allSatisfy(\.scanned) }
 
     var content: JPEGContent {
-        .image(width: width, height: height, components: components.count, depth: depth)
+        .image(
+            width: width, height: height, components: components.count, depth: depth,
+            sampling: [components[0].across, components[0].down])
     }
 
     /// The number of components, then the identifier and the two tables of
