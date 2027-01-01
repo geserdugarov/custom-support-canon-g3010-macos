@@ -46,18 +46,17 @@ enum ESCL {
         case "Pixels", nil: scale = dpi
         default: throw invalid
         }
-        func axis(_ offset: String, _ length: String) throws -> Range<Int> {
-            let start = try area.number(offset, fallback: 0)
-            let size = try area.number(length)
-            guard start <= 10_000, size <= 10_000 else { throw invalid }
-            // Rounding the offset and length separately can push the far
-            // edge past the bed when both are odd at 600 dpi.
-            func units(_ edge: Int) -> Int { (edge * 300 + scale / 2) / scale }
-            return units(start)..<units(start + size)
+        // A pixel is a whole number of 1/300 inch units except at 600 dpi.
+        // Keep those pixels, so an odd edge is only rounded for the printer.
+        let unit = max(300, scale)
+        func value(_ name: String, fallback: Int? = nil) throws -> Int {
+            let number = try area.number(name, fallback: fallback)
+            guard number <= 10_000 else { throw invalid }
+            return number * unit / scale
         }
-        let x = try axis("XOffset", "Width")
-        let y = try axis("YOffset", "Height")
-        return ScanRegion(x: x.lowerBound, y: y.lowerBound, width: x.count, height: y.count)
+        return try ScanRegion(
+            x: value("XOffset", fallback: 0), y: value("YOffset", fallback: 0),
+            width: value("Width"), height: value("Height"), unitsPerInch: unit)
     }
 
     static func capabilities(uuid: UUID) -> String {

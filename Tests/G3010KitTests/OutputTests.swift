@@ -118,6 +118,67 @@ final class OutputTests: XCTestCase {
         try assertOnlyHighlight(frame.convert(), size: page.size)
     }
 
+    func testWholeMediaIsRecognizedWhenTheOffsetRoundsToNoPixels() throws {
+        // 3 mils at 150 dpi is no pixel, but the media edge, 670 mils, is
+        // 101 pixels away while the 667 mil page is only 100 pixels long.
+        let region = ScanRegion(x: 1, y: 5, width: 200, height: 200)
+        let settings = try ScanSettings(dpi: 150, format: .png, region: region)
+        let ticket = try region.wsd(on: Platen(width: 8500, height: 11680))
+        XCTAssertEqual(ticket, ScanRegion(x: 3, y: 17, width: 667, height: 666))
+        let edges = CGRect(x: 0, y: 3, width: 101, height: 98)
+        let full = try ScanFixtures.sample(width: 101, height: 101, highlight: edges)
+        let frame = ScanImage(bytes: full, settings: settings, regionInMils: ticket)
+        try assertOnlyHighlight(frame.convert(), size: edges.size)
+    }
+
+    func testOneReadingOfTheFrameHasToFitBothAxes() throws {
+        // 101 pixels is the whole media across, but 80 down is 50 too few.
+        let region = ScanRegion(x: 1, y: 50, width: 100, height: 80)
+        let settings = try ScanSettings(format: .png, region: region)
+        let ticket = try region.wsd(on: Platen(width: 8500, height: 11680))
+        let page = CGRect(x: 0, y: 0, width: 100, height: 80)
+        let cropped = try ScanFixtures.sample(width: 101, height: 80, highlight: page)
+        for geometry in [nil, ticket] {
+            let frame = ScanImage(bytes: cropped, settings: settings, regionInMils: geometry)
+            try assertOnlyHighlight(frame.convert(), size: page.size)
+        }
+        // Whole media across and a cropped page down is neither kind of frame.
+        let offset = try ScanSettings(format: .png, region: ScanRegion(x: 50, y: 50, width: 100, height: 80))
+        XCTAssertThrowsError(try ScanImage.convert(ScanFixtures.sample(height: 80), settings: offset))
+        // Without a margin a short axis is the same in both readings.
+        let flush = try ScanSettings(format: .png, region: ScanRegion(x: 50, width: 100, height: 80))
+        let short = CGRect(x: 50, y: 0, width: 100, height: 70)
+        let full = try ScanFixtures.sample(height: 70, highlight: short)
+        try assertOnlyHighlight(ScanImage.convert(full, settings: flush), size: short.size)
+    }
+
+    func testOddPixelSelectionAt600DpiKeepsEveryRequestedPixel() throws {
+        // These pixel edges fall between units of 1/300 inch.
+        let settings = try ESCL.settings(
+            ScanFixtures.ticket(
+                """
+                <scan:XResolution>600</scan:XResolution><pwg:DocumentFormat>image/png</pwg:DocumentFormat>
+                <pwg:ScanRegion>
+                  <pwg:ContentRegionUnits>escl:Pixels</pwg:ContentRegionUnits>
+                  <pwg:XOffset>1</pwg:XOffset><pwg:YOffset>3</pwg:YOffset>
+                  <pwg:Width>601</pwg:Width><pwg:Height>301</pwg:Height>
+                </pwg:ScanRegion>
+                """))
+        XCTAssertEqual(settings.region, ScanRegion(x: 1, y: 3, width: 601, height: 301, unitsPerInch: 600))
+        let ticket = try settings.region.wsd(on: Platen(width: 8500, height: 11680))
+        XCTAssertEqual(ticket, ScanRegion(x: 2, y: 5, width: 1001, height: 502))
+        let rect = CGRect(x: 1, y: 3, width: 601, height: 301)
+        let full = try ScanFixtures.sample(width: 602, height: 304, highlight: rect)
+        let page = CGRect(origin: .zero, size: rect.size)
+        let cropped = try ScanFixtures.sample(width: 601, height: 301, highlight: page)
+        for geometry in [nil, ticket] {
+            for reply in [full, cropped] {
+                let frame = ScanImage(bytes: reply, settings: settings, regionInMils: geometry)
+                try assertOnlyHighlight(frame.convert(), size: rect.size)
+            }
+        }
+    }
+
     func testCropRejectsAmbiguousMarginsAndDisablesFullFrameJPEGPassThrough() throws {
         let settings = try ScanSettings(region: ScanRegion(x: 50, y: 10, width: 100, height: 80))
         XCTAssertThrowsError(try ScanImage.convert(ScanFixtures.sample(width: 120), settings: settings))
@@ -214,6 +275,15 @@ final class OutputTests: XCTestCase {
                 return new
             })
         try fm.removeItem(at: output.url)
+
+        // An interrupt after the scan, while the file is written, withholds it.
+        let stop = Cancellation()
+        XCTAssertThrowsError(
+            try output.write(cancel: stop) {
+                stop.cancel()
+                return new
+            })
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: folder.path), [])
 
         try output.write { new }
         XCTAssertEqual(try Data(contentsOf: output.url), new)

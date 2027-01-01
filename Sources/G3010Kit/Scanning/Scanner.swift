@@ -38,8 +38,11 @@ struct WSScanner {
 
     func read(_ settings: ScanSettings, cancel: Cancellation) throws -> ScanImage {
         let (ticket, creation) = try begin(settings, cancel: cancel)
-        let job = try WSJob(creation)
+        // The scanner stays occupied once it has allocated a job number, so
+        // anything else that is wrong with the reply is cancelled below.
+        let id = try WSJob.id(in: creation)
         do {
+            let job = try WSJob(creation)
             try cancel.check()
             try ticket.validateResolution(in: creation)
             let (response, multipart) = try send(.retrieve, job.retrieval, cancel: cancel)
@@ -50,7 +53,7 @@ struct WSScanner {
         } catch {
             // A separate, short request can still reach the scanner when
             // the user has already interrupted the retrieval connection.
-            _ = try? send(.cancel, job.cancellation, cancel: Cancellation())
+            _ = try? send(.cancel, WSJob.cancellation(id), cancel: Cancellation())
             if error is ScannerBusy { throw Problem("Scanner became busy while returning the image.") }
             throw error
         }

@@ -50,7 +50,7 @@ struct ScanCommand {
         let scanner = try WSScanner(host: printer.host)
         let cancel = Cancellation()
         try withInterrupts(cancel) {
-            try output.write {
+            try output.write(cancel: cancel) {
                 print("Scanning at \(settings.dpi) dpi from \(printer.host)…")
                 let bytes = try scanner.scan(settings, cancel: cancel)
                 try cancel.check()

@@ -72,33 +72,38 @@ struct ScanImage {
     private func selection(in image: CGImage) throws -> CGImage {
         let invalid = Problem("The returned image does not match the requested scan region.")
         let r = regionInMils ?? settings.region
-        let scale = regionInMils == nil ? 300 : 1000
+        let scale = regionInMils == nil ? settings.region.unitsPerInch : 1000
         func pixels(_ units: Int) -> Int { (units * settings.dpi + scale / 2) / scale }
         /// The pixels to keep on one axis when the reply holds the whole input
         /// `media` and when it is an already cropped `page`, where each fits.
         func bounds(
             _ extent: Int, offset: Int, length: Int
-        ) -> (media: Range<Int>?, page: Range<Int>?, whole: Bool) {
+        ) -> (media: Range<Int>?, page: Range<Int>?, exact: Bool) {
             let origin = pixels(offset)
             let end = max(origin + 1, pixels(offset + length))
             // A scanner that crops sizes the page from the region length.
             // The difference of two rounded edges can be a pixel off.
             let size = max(1, pixels(length))
-            let media = origin < extent && extent >= end - 1 ? origin..<min(end, extent) : nil
+            // Without a margin a short reply starts at the same pixel either way.
+            let fits = origin < extent && (origin == 0 || extent >= end - 1)
+            let media = fits ? origin..<min(end, extent) : nil
             let page = extent <= size + 1 ? 0..<min(size, extent) : nil
-            // Exact input-media dimensions take precedence over the one-pixel
-            // rounding allowance for a scanner that already cropped the page.
-            // Without an offset they are the dimensions of that page too.
-            return (media, page, media != nil && (page == nil || origin > 0 && extent == end))
+            // The media length is evidence of whole media only where a cropped
+            // page has another length, even if the offset rounds to no pixels.
+            return (media, page, extent == end && end != size)
         }
         let width = bounds(image.width, offset: r.x, length: r.width)
         let height = bounds(image.height, offset: r.y, length: r.height)
+        // The reply is one kind of frame, so a reading has to fit both axes.
+        var frame: (x: Range<Int>, y: Range<Int>)?
+        if let x = width.page, let y = height.page { frame = (x, y) }
         // Whole media a pixel short is as long as a cropped page rounded up
-        // when the offset is a few pixels. The other axis tells them apart.
-        let whole = width.whole || height.whole
-        guard let x = whole ? width.media ?? width.page : width.page ?? width.media,
-            let y = whole ? height.media ?? height.page : height.page ?? height.media
-        else { throw invalid }
+        // when the offset is a few pixels. Exact media dimensions on either
+        // axis take precedence over that one-pixel rounding allowance.
+        if let x = width.media, let y = height.media, frame == nil || width.exact || height.exact {
+            frame = (x, y)
+        }
+        guard let (x, y) = frame else { throw invalid }
         if x.count == image.width, y.count == image.height { return image }
         let rectangle = CGRect(x: x.lowerBound, y: y.lowerBound, width: x.count, height: y.count)
         guard let result = image.cropping(to: rectangle) else { throw invalid }
@@ -139,7 +144,7 @@ struct ScanOutput {
     /// Reserve a private staging file alongside the destination before any
     /// movement of the scanner. Publish only complete data, without replacing
     /// an existing file, directory, or symlink even if it appeared mid-scan.
-    func write(_ scan: () throws -> Data) throws {
+    func write(cancel: Cancellation = Cancellation(), _ scan: () throws -> Data) throws {
         let folder = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(
             at: folder, withIntermediateDirectories: true,
@@ -158,6 +163,8 @@ struct ScanOutput {
             try handle.write(contentsOf: bytes)
             try handle.synchronize()
             try handle.close()
+            // An interrupt during a slow write must still keep the file back.
+            try cancel.check()
             guard renamex_np(partial.path, url.path, UInt32(RENAME_EXCL)) == 0 else {
                 throw Problem("Could not save \(url.path). \(String(cString: strerror(errno)))")
             }

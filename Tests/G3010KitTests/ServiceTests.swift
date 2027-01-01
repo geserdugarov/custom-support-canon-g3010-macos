@@ -46,21 +46,35 @@ final class ServiceTests: XCTestCase {
             """)
         XCTAssertEqual(
             try ESCL.settings(pixels),
-            try ScanSettings(dpi: 600, format: .pdf, region: ScanRegion(width: 600, height: 900)))
+            try ScanSettings(
+                dpi: 600, format: .pdf, region: ScanRegion(width: 1200, height: 1800, unitsPerInch: 600)))
+        let overview = ScanFixtures.ticket(
+            """
+            <scan:XResolution>150</scan:XResolution>
+            <pwg:ScanRegion><pwg:XOffset>3</pwg:XOffset><pwg:Width>1272</pwg:Width>
+            <pwg:Height>1754</pwg:Height></pwg:ScanRegion>
+            """)
+        XCTAssertEqual(try ESCL.settings(overview).region, ScanRegion(x: 6, width: 2544, height: 3508))
     }
 
-    func testPixelRegionsRoundBothEdgesAtTheBedBoundary() throws {
-        let pixels = ScanFixtures.ticket(
-            """
-            <scan:XResolution>600</scan:XResolution>
-            <pwg:ScanRegion>
-              <pwg:ContentRegionUnits>escl:Pixels</pwg:ContentRegionUnits>
-              <pwg:XOffset>1</pwg:XOffset><pwg:YOffset>3</pwg:YOffset>
-              <pwg:Width>5101</pwg:Width><pwg:Height>7013</pwg:Height>
-            </pwg:ScanRegion>
-            """)
+    func testOddPixelRegionsAt600DpiKeepTheirEdgesUpToTheBedBoundary() throws {
+        func region(width: Int) -> Data {
+            ScanFixtures.ticket(
+                """
+                <scan:XResolution>600</scan:XResolution>
+                <pwg:ScanRegion>
+                  <pwg:ContentRegionUnits>escl:Pixels</pwg:ContentRegionUnits>
+                  <pwg:XOffset>1</pwg:XOffset><pwg:YOffset>3</pwg:YOffset>
+                  <pwg:Width>\(width)</pwg:Width><pwg:Height>7013</pwg:Height>
+                </pwg:ScanRegion>
+                """)
+        }
+        let exact = try ESCL.settings(region(width: 5101)).region
+        XCTAssertEqual(exact, ScanRegion(x: 1, y: 3, width: 5101, height: 7013, unitsPerInch: 600))
         XCTAssertEqual(
-            try ESCL.settings(pixels).region, ScanRegion(x: 1, y: 2, width: 2550, height: 3506))
+            try exact.wsd(on: Platen(width: 8500, height: 11680)),
+            ScanRegion(x: 2, y: 5, width: 8498, height: 11675))
+        XCTAssertThrowsError(try ESCL.settings(region(width: 5102)))
     }
 
     func testInvalidTicketsNeverScan() throws {

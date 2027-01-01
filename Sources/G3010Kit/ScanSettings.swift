@@ -33,16 +33,19 @@ enum Paper: String, CaseIterable, Sendable {
 }
 
 /// eSCL coordinates are 1/300 inch, independent of the chosen output resolution.
+/// A pixel selection at 600 dpi has odd edges between them, so it keeps 1/600.
 struct ScanRegion: Equatable, Sendable {
     var x = 0
     var y = 0
     let width: Int
     let height: Int
+    var unitsPerInch = 300
 
     func validate() throws {
         let bed = Paper.full.region
-        guard (1...bed.width).contains(width), (1...bed.height).contains(height),
-            (0...(bed.width - width)).contains(x), (0...(bed.height - height)).contains(y)
+        let (w, h) = (bed.width * unitsPerInch / 300, bed.height * unitsPerInch / 300)
+        guard (1...w).contains(width), (1...h).contains(height),
+            (0...(w - width)).contains(x), (0...(h - height)).contains(y)
         else { throw Problem("The requested scan region is outside the flatbed.") }
     }
 
@@ -50,7 +53,7 @@ struct ScanRegion: Equatable, Sendable {
     /// nominal A4/Letter sizes to the device's actual imageable area.
     func wsd(on bed: Platen) throws -> ScanRegion {
         try validate()
-        func mils(_ n: Int) -> Int { (n * 10 + 1) / 3 }
+        func mils(_ n: Int) -> Int { (n * 1000 + unitsPerInch / 2) / unitsPerInch }
         let left = mils(x)
         let top = mils(y)
         let w = min(mils(x + width), bed.width) - left

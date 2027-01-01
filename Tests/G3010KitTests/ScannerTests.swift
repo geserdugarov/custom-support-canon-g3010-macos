@@ -126,6 +126,22 @@ final class ScannerTests: XCTestCase {
         }
     }
 
+    func testUnusableJobTokenCancelsTheAllocatedJob() {
+        let oversized = String(repeating: "a", count: 4097)
+        for token in ["", "<JobToken></JobToken>", "<JobToken>\(oversized)</JobToken>"] {
+            device.calls = []
+            device.job = "<JobId>17</JobId>" + token
+            XCTAssertThrowsError(try scanner.read(ScanSettings(), cancel: Cancellation()))
+            XCTAssertEqual(
+                device.calls, ["GetScannerElementsRequest", "CreateScanJobRequest", "CancelJobRequest"])
+        }
+        // Without a job number there is nothing to name in CancelJob.
+        device.calls = []
+        device.job = "<JobId>none</JobId><JobToken>token</JobToken>"
+        XCTAssertThrowsError(try scanner.read(ScanSettings(), cancel: Cancellation()))
+        XCTAssertEqual(device.calls, ["GetScannerElementsRequest", "CreateScanJobRequest"])
+    }
+
     func testInterruptedCreationCancelsExactlyOnce() {
         let cancellation = Cancellation()
         device.onCreate = { cancellation.cancel() }

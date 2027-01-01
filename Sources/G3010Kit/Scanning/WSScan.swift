@@ -71,17 +71,25 @@ struct WSJob: Equatable {
     let id: UInt32
     private let token: String
 
-    init(_ response: Element) throws {
+    /// CancelJob needs only the job number. Read it on its own, so that a
+    /// reply with an unusable token still names the job the scanner holds.
+    static func id(in response: Element) throws -> UInt32 {
         guard let value = try UInt32(response.required("JobId").text) else {
             throw Problem("Invalid WS-Scan job number.")
         }
+        return value
+    }
+
+    static func cancellation(_ id: UInt32) -> String { "<w:JobId>\(id)</w:JobId>" }
+
+    init(_ response: Element) throws {
+        id = try Self.id(in: response)
         let token = try response.required("JobToken").content
         guard (1...4096).contains(token.utf8.count) else { throw Problem("Invalid WS-Scan job token.") }
-        id = value
         self.token = token
     }
 
-    var cancellation: String { "<w:JobId>\(id)</w:JobId>" }
+    var cancellation: String { Self.cancellation(id) }
 
     var retrieval: String {
         """
