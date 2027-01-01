@@ -80,7 +80,9 @@ struct ScanImage {
             // Exact input-media dimensions take precedence over the one-pixel
             // rounding allowance for a scanner that already cropped the page.
             if extent == end { return origin..<end }
-            let size = end - origin
+            // A scanner that crops sizes the page from the region length.
+            // The difference of two rounded edges can be a pixel off.
+            let size = max(1, pixels(length))
             if extent <= size + 1 { return 0..<min(size, extent) }
             guard origin < extent, extent >= end - 1 else { throw invalid }
             return origin..<min(end, extent)

@@ -30,9 +30,12 @@ final class Controller: ObservableObject {
     private var found: (host: String, id: UUID?)?
     private var process: Process?
 
+    // An empty field means the default queue shown as its placeholder.
+    var queueName: String { queue.isEmpty ? Command.defaultQueue : queue }
+
     // Only a custom queue should bypass the saved scanner host.
     var queueOptions: [String] {
-        queue.isEmpty || queue == Command.defaultQueue ? [] : ["--queue", queue]
+        queueName == Command.defaultQueue ? [] : ["--queue", queueName]
     }
 
     var destination: [String] {
@@ -152,7 +155,7 @@ final class Controller: ObservableObject {
 
     func confirmRemoval(printer: Bool) {
         let alert = NSAlert()
-        alert.messageText = printer ? "Remove \(queue)?" : "Remove the Image Capture service?"
+        alert.messageText = printer ? "Remove \(queueName)?" : "Remove the Image Capture service?"
         alert.informativeText =
             printer
             ? "This removes the empty print queue. The Canon driver and scanning settings stay in place."
@@ -160,7 +163,7 @@ final class Controller: ObservableObject {
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Remove")
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        let args = printer ? ["uninstall", "--queue", queue, "--yes"] : ["bridge", "uninstall"]
+        let args = printer ? ["uninstall", "--queue", queueName, "--yes"] : ["bridge", "uninstall"]
         run(args, progress: "Removing…", success: printer ? "Print queue removed" : "Login service removed")
     }
 }

@@ -106,6 +106,26 @@ final class ScannerTests: XCTestCase {
         }
     }
 
+    func testOmittedFinalHeightEqualsTheReportedWidth() throws {
+        for (width, extra) in [(300, ""), (150, ""), (300, "<Height>150</Height>"), (300, "<Height/>")] {
+            device.calls = []
+            device.job =
+                Fixture.job + """
+                    <DocumentFinalParameters><MediaSides><MediaFront><Resolution>
+                    <Width>\(width)</Width>\(extra)
+                    </Resolution></MediaFront></MediaSides></DocumentFinalParameters>
+                    """
+            if width == 300 && extra.isEmpty {
+                XCTAssertNoThrow(try scanner.read(ScanSettings(), cancel: Cancellation()))
+                XCTAssertEqual(device.calls.last, "RetrieveImageRequest")
+            } else {
+                XCTAssertThrowsError(try scanner.read(ScanSettings(), cancel: Cancellation()))
+                XCTAssertEqual(
+                    device.calls, ["GetScannerElementsRequest", "CreateScanJobRequest", "CancelJobRequest"])
+            }
+        }
+    }
+
     func testInterruptedCreationCancelsExactlyOnce() {
         let cancellation = Cancellation()
         device.onCreate = { cancellation.cancel() }

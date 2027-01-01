@@ -102,9 +102,12 @@ struct WSTicket {
         guard response["DocumentFinalParameters"] != nil else { return }
         let resolution = try response.required("DocumentFinalParameters")
             .required("MediaSides").required("MediaFront").required("Resolution")
-        guard try Int(resolution.required("Width").text) == dpi,
-            try Int(resolution.required("Height").text) == dpi
-        else { throw Problem("The scanner did not honor the requested \(dpi) dpi resolution.") }
+        let width = try Int(resolution.required("Width").text)
+        // WS-Scan defines an omitted Height as equal to Width.
+        let height = try resolution["Height"] == nil ? width : Int(resolution.required("Height").text)
+        guard width == dpi, height == dpi else {
+            throw Problem("The scanner did not honor the requested \(dpi) dpi resolution.")
+        }
     }
 }
 

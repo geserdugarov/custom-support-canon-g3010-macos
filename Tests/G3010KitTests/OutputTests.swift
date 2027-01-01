@@ -78,6 +78,26 @@ final class OutputTests: XCTestCase {
         try assertOnlyHighlight(ScanImage.convert(cropped, settings: settings), size: rect.size)
     }
 
+    func testAlreadyCroppedFrameKeepsTheRoundedRegionLength() throws {
+        // 666 mils at 150 dpi is 100 pixels, while the rounded edges of
+        // the same ticket, 3 and 102, are only 99 pixels apart.
+        let region = ScanRegion(x: 5, y: 5, width: 200, height: 200)
+        let settings = try ScanSettings(dpi: 150, format: .png, region: region)
+        let ticket = try region.wsd(on: Platen(width: 8500, height: 11680))
+        XCTAssertEqual(ticket, ScanRegion(x: 17, y: 17, width: 666, height: 666))
+        let page = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let cropped = try ScanFixtures.sample(width: 100, height: 100, highlight: page)
+        for geometry in [nil, ticket] {
+            let frame = ScanImage(bytes: cropped, settings: settings, regionInMils: geometry)
+            try assertOnlyHighlight(frame.convert(), size: page.size)
+        }
+        // A whole-media reply is still cut at the absolute ticket edges.
+        let edges = CGRect(x: 3, y: 3, width: 99, height: 99)
+        let full = try ScanFixtures.sample(width: 102, height: 102, highlight: edges)
+        let frame = ScanImage(bytes: full, settings: settings, regionInMils: ticket)
+        try assertOnlyHighlight(frame.convert(), size: edges.size)
+    }
+
     func testCropRejectsAmbiguousMarginsAndDisablesFullFrameJPEGPassThrough() throws {
         let settings = try ScanSettings(region: ScanRegion(x: 50, y: 10, width: 100, height: 80))
         XCTAssertThrowsError(try ScanImage.convert(ScanFixtures.sample(width: 120), settings: settings))

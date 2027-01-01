@@ -1,4 +1,5 @@
 #if APP_PREVIEW
+    import G3010Kit
     import SwiftUI
 
     @main
@@ -13,9 +14,11 @@
             precondition(check.destination == ["--queue", "Office"] && check.identity == check.destination)
             check.host = " printer.local "
             precondition(check.destination == ["--queue", "Office", "--host", "printer.local"])
+            precondition(check.queueName == "Office")
             check.queue = ""
             precondition(
                 check.destination == ["--host", "printer.local"] && check.identity == check.destination)
+            precondition(check.queueName == Command.defaultQueue)
             check.host = ""
             precondition(check.destination.isEmpty && check.identity.isEmpty)
             check.run(["doctor", "--offline"] + check.queueOptions, progress: "Checking…", success: "Done")
