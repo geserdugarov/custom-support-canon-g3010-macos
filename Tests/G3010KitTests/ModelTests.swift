@@ -51,6 +51,23 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(ScanFormat(extension: "tif"), .tiff)
     }
 
+    func testClippingToTheBedTakesNoMoreThanAnUnscannedStrip() throws {
+        let bed = Platen(width: 8500, height: 11680)
+        func strip(y: Int, height: Int) -> ScanRegion { ScanRegion(y: y, width: 100, height: height) }
+        // Five pixels at the end of the nominal glass are 16 mils. The bed
+        // holds 3 of them, which is one pixel.
+        XCTAssertThrowsError(try strip(y: 3503, height: 5).wsd(on: bed))
+        // A short selection can lose an eighth: 13 of 226 mils, not of 93.
+        XCTAssertEqual(
+            try strip(y: 3440, height: 68).wsd(on: bed),
+            ScanRegion(y: 11467, width: 333, height: 213, unitsPerInch: 1000))
+        XCTAssertThrowsError(try strip(y: 3480, height: 28).wsd(on: bed))
+        // A4 is 8267 × 11693 mils and can lose a quarter inch on each axis.
+        XCTAssertNoThrow(try Paper.a4.region.wsd(on: Platen(width: 8017, height: 11443)))
+        XCTAssertThrowsError(try Paper.a4.region.wsd(on: Platen(width: 8017, height: 11442)))
+        XCTAssertThrowsError(try Paper.a4.region.wsd(on: Platen(width: 8016, height: 11443)))
+    }
+
     func testPlatenMinimumAppliesToTheInputMediaAndNotTheSelection() throws {
         // The smallest document is one inch square. A smaller selection is
         // fine where its far edges are that far from the origin of the bed.

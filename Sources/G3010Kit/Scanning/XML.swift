@@ -24,6 +24,11 @@ struct Element {
         return value
     }
 
+    /// An element that can be left out, but never repeated.
+    func optional(_ name: String) throws -> Element? {
+        self[name] == nil ? nil : try required(name)
+    }
+
     static func parse(_ data: Data) throws -> Element {
         guard !data.isEmpty, data.count <= 1_048_576, !data.contains(0),
             let string = String(data: data, encoding: .utf8),

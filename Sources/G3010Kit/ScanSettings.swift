@@ -62,9 +62,16 @@ struct ScanRegion: Equatable, Sendable {
         let top = mils(y)
         let w = min(mils(x + width), bed.width) - left
         let h = min(mils(y + height), bed.height) - top
+        // Clipping takes no more of the selection than an unscanned strip
+        // would, so most of a region near the edge cannot go missing.
+        func kept(_ clipped: Int, of length: Int) -> Bool {
+            clipped >= length - Self.unscanned(of: length, unitsPerInch: 1000)
+        }
         // The platen minimum is the smallest document. That is the input
         // media, which reaches the far edges of the selection.
-        guard w >= 1, h >= 1, left + w >= bed.minWidth, top + h >= bed.minHeight else {
+        guard kept(w, of: mils(x + width) - left), kept(h, of: mils(y + height) - top),
+            left + w >= bed.minWidth, top + h >= bed.minHeight
+        else {
             throw Problem("The selected area is too small or outside the scanner's usable bed.")
         }
         return ScanRegion(x: left, y: top, width: w, height: h, unitsPerInch: 1000)

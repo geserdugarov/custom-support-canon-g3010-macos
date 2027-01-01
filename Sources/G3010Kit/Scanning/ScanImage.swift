@@ -3,12 +3,19 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+/// What a reply holds: the selection alone, or the whole input media around it.
+enum ScanFrame: Equatable { case selection, media }
+
 /// Keep the returned attachment and the geometry of its successful ticket
 /// together while the caller releases the scanner lock before conversion.
 struct ScanImage {
     let bytes: Data
     let settings: ScanSettings
     let regionInMils: ScanRegion?
+    /// The device's bed, which goes with the ticket's region.
+    var bedInMils: Platen? = nil
+    /// The frame that the scanner announced for this job, if it named one.
+    var reported: ScanFrame? = nil
 
     static func convert(_ bytes: Data, settings: ScanSettings) throws -> Data {
         try ScanImage(bytes: bytes, settings: settings, regionInMils: nil).convert()
@@ -34,6 +41,11 @@ struct ScanImage {
             CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
         else { throw invalid }
 
+        // A color scan needs its color channels. Nothing restores them.
+        let space = image.colorSpace
+        guard settings.color == .gray || (space?.baseColorSpace ?? space)?.model == .rgb else {
+            throw Problem("The scanner returned an image without color for a color scan.")
+        }
         let selected = try selection(in: image)
         let gray = settings.color == .gray && selected.colorSpace?.model != .monochrome
         let page = try gray ? grayscale(selected) : selected
@@ -74,10 +86,15 @@ struct ScanImage {
         let r = regionInMils ?? settings.region
         let scale = r.unitsPerInch
         func pixels(_ units: Int) -> Int { (units * settings.dpi + scale / 2) / scale }
+        // Without the limits of the device, the nominal glass is the bed.
+        let glass = Paper.full.region
+        let bed =
+            (regionInMils == nil ? nil : bedInMils)
+            ?? Platen(width: glass.width * scale / 300, height: glass.height * scale / 300)
         /// The pixels to keep on one axis when the reply holds the whole input
         /// `media` and when it is an already cropped `page`, where each fits.
         func bounds(
-            _ extent: Int, offset: Int, length: Int
+            _ extent: Int, offset: Int, length: Int, bed: Int
         ) -> (media: Range<Int>?, page: Range<Int>?, exact: Bool) {
             let origin = pixels(offset)
             let end = max(origin + 1, pixels(offset + length))
@@ -88,22 +105,28 @@ struct ScanImage {
             // lost part of the page.
             let least = size - ScanRegion.unscanned(of: size, unitsPerInch: settings.dpi)
             // Without a margin a short reply starts at the same pixel either way.
-            let fits = origin < extent && extent >= (origin == 0 ? least : end - 1)
+            // No media is longer than the bed at this resolution, whose far
+            // edge rounds to a pixel. A longer reply has another resolution.
+            let fits =
+                origin < extent && extent >= (origin == 0 ? least : end - 1) && extent <= pixels(bed) + 1
             let media = fits ? origin..<min(end, extent) : nil
             let page = (least...(size + 1)).contains(extent) ? 0..<min(size, extent) : nil
             // The media length is evidence of whole media only where a cropped
             // page has another length, even if the offset rounds to no pixels.
             return (media, page, extent == end && end != size)
         }
-        let width = bounds(image.width, offset: r.x, length: r.width)
-        let height = bounds(image.height, offset: r.y, length: r.height)
+        let width = bounds(image.width, offset: r.x, length: r.width, bed: bed.width)
+        let height = bounds(image.height, offset: r.y, length: r.height, bed: bed.height)
         // The reply is one kind of frame, so a reading has to fit both axes.
+        // A scanner that announced its frame has settled which one it is.
         var frame: (x: Range<Int>, y: Range<Int>)?
-        if let x = width.page, let y = height.page { frame = (x, y) }
+        if reported != .media, let x = width.page, let y = height.page { frame = (x, y) }
         // Whole media a pixel short is as long as a cropped page rounded up
         // when the offset is a few pixels. Exact media dimensions on either
         // axis take precedence over that one-pixel rounding allowance.
-        if let x = width.media, let y = height.media, frame == nil || width.exact || height.exact {
+        if reported != .selection, let x = width.media, let y = height.media,
+            frame == nil || width.exact || height.exact
+        {
             frame = (x, y)
         }
         guard let (x, y) = frame else { throw invalid }

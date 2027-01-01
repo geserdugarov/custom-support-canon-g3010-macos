@@ -181,6 +181,76 @@ final class OutputTests: XCTestCase {
         }
     }
 
+    func testReplyBeyondTheBedAtTheRequestedResolutionIsRejected() throws {
+        // A 300 dpi raster for a 150 dpi ticket is twice the bed on each axis.
+        // Its top left quarter is not the page.
+        let a4 = try ScanSettings(dpi: 150, format: .pdf)
+        let bed = Platen(width: 8500, height: 11680)
+        let ticket = try a4.region.wsd(on: bed)
+        func frame(_ width: Int, _ height: Int, device: Bool) throws -> ScanImage {
+            let reply = try ScanFixtures.sample(width: width, height: height)
+            return ScanImage(
+                bytes: reply, settings: a4, regionInMils: device ? ticket : nil, bedInMils: bed)
+        }
+        for device in [true, false] {
+            XCTAssertThrowsError(try frame(2480, 3504, device: device).convert())
+            XCTAssertThrowsError(try frame(2480, 1752, device: device).convert())
+            XCTAssertThrowsError(try frame(1240, 3504, device: device).convert())
+        }
+        // The bed is 1275 × 1752 pixels, whose far edges round to a pixel.
+        for (width, height, accepted) in [
+            (1275, 1752, true), (1276, 1753, true), (1277, 1752, false), (1275, 1754, false),
+        ] {
+            let result = try? frame(width, height, device: true).convert()
+            XCTAssertEqual(result != nil, accepted, "\(width) × \(height)")
+        }
+        // Without the device's limits the nominal glass is 1276 × 1754 pixels.
+        for (width, height, accepted) in [(1277, 1755, true), (1278, 1754, false), (1276, 1756, false)] {
+            let result = try? frame(width, height, device: false).convert()
+            XCTAssertEqual(result != nil, accepted, "\(width) × \(height)")
+        }
+    }
+
+    func testAnnouncedFrameDecidesBetweenTheTwoReadings() throws {
+        // 101 pixels are the 102 pixel media a pixel short, and the 100 pixel
+        // page rounded up. The size alone selects the page.
+        let region = ScanRegion(x: 2, y: 2, width: 100, height: 100)
+        let settings = try ScanSettings(format: .png, region: region)
+        let ticket = try region.wsd(on: Platen(width: 8500, height: 11680))
+        XCTAssertEqual(ticket, ScanRegion(x: 7, y: 7, width: 333, height: 333, unitsPerInch: 1000))
+        func frame(_ side: Int, _ reported: ScanFrame?, highlight: CGRect? = nil) throws -> ScanImage {
+            let reply = try ScanFixtures.sample(width: side, height: side, highlight: highlight)
+            return ScanImage(bytes: reply, settings: settings, regionInMils: ticket, reported: reported)
+        }
+        let media = CGRect(x: 2, y: 2, width: 99, height: 99)
+        let page = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let cases: [(ScanFrame?, CGRect)] = [(.media, media), (.selection, page), (nil, page)]
+        for (reported, kept) in cases {
+            let result = try frame(101, reported, highlight: kept).convert()
+            try assertOnlyHighlight(result, size: kept.size)
+        }
+        // An announced selection is no larger than its page, and announced
+        // media no shorter than the far edges of the selection.
+        XCTAssertThrowsError(try frame(200, .selection).convert())
+        XCTAssertNoThrow(try frame(200, .media).convert())
+        XCTAssertThrowsError(try frame(100, .media).convert())
+        XCTAssertNoThrow(try frame(100, .selection).convert())
+    }
+
+    func testColorScanNeedsAnImageWithColorChannels() throws {
+        let sample = try ScanFixtures.sample()
+        for source in [ScanFormat.png, .jpeg, .tiff] {
+            let gray = try ScanImage.convert(
+                sample, settings: ScanFixtures.settings(color: .gray, format: source))
+            for format in ScanFormat.allCases {
+                let color = try ScanFixtures.settings(format: format)
+                XCTAssertThrowsError(try ScanImage.convert(gray, settings: color), "\(source) \(format)")
+                let same = try ScanFixtures.settings(color: .gray, format: format)
+                XCTAssertNoThrow(try ScanImage.convert(gray, settings: same), "\(source) \(format)")
+            }
+        }
+    }
+
     func testSmallSelectionCanLoseAnEighthOfItsLength() throws {
         // Both readings of a reply have the same lower bound: the selection
         // at the origin of the bed, and a page the scanner cropped itself.

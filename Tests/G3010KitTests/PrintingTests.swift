@@ -9,6 +9,10 @@ final class PrintingTests: XCTestCase {
         /// Jobs submitted after the first check and before the queue closes.
         var lateJobs = 0
         var failing: Set<String> = []
+        /// A queue that another setup puts under the same name once it is closed.
+        var replacement: QueueInfo?
+        /// The step that the user interrupts, before or after it takes effect.
+        var interrupt: (step: String, done: Bool)?
 
         mutating func update(jobs: Int? = nil, accepting: Bool) {
             guard let queue = installed else { return }
@@ -20,14 +24,20 @@ final class PrintingTests: XCTestCase {
     private let queue = try! QueueName("Lab_A")
     private let printer = Printer(host: try! PrinterHost("printer.local"))
     private var scheduler = Scheduler()
+    private var stop = Cancellation()
 
     private func mock() -> Printing {
         Printing(
             inspect: { _ in self.scheduler.installed }, available: { _ in true },
-            execute: { command in
+            execute: { command, cancel in
                 self.scheduler.calls.append(command)
                 let tool = URL(fileURLWithPath: command.path).lastPathComponent
                 let step = command.arguments.contains("-x") ? "remove" : tool
+                let interrupt = self.scheduler.interrupt.flatMap { $0.step == step ? $0 : nil }
+                if interrupt?.done == false { self.stop.cancel() }
+                defer { if interrupt?.done == true { self.stop.cancel() } }
+                // An interrupt ends the tool that it is passed on to.
+                if cancel?.cancelled == true { throw Problem("\(step) stopped") }
                 if self.scheduler.failing.contains(step) { throw Problem("\(step) failed") }
                 if command.arguments.contains("-p") {
                     self.scheduler.installed = QueueInfo(
@@ -35,6 +45,7 @@ final class PrintingTests: XCTestCase {
                         shared: false, pendingJobs: 0, accepting: true)
                 } else if tool == "cupsreject" {
                     self.scheduler.update(jobs: self.scheduler.lateJobs, accepting: false)
+                    if let other = self.scheduler.replacement { self.scheduler.installed = other }
                 } else if tool == "cupsaccept" {
                     self.scheduler.update(accepting: true)
                 } else if step == "remove" {
@@ -127,6 +138,104 @@ final class PrintingTests: XCTestCase {
         try tools.uninstall(queue: queue, confirmed: true, dryRun: false)
         XCTAssertEqual(steps, ["remove"])
         XCTAssertNil(scheduler.installed)
+    }
+
+    func testQueueReplacedDuringRemovalIsNeitherDeletedNorReopened() throws {
+        let tools = mock()
+        let original = QueueInfo(
+            deviceURI: printer.printURI, location: QueueInfo.marker, shared: false, pendingJobs: 0,
+            accepting: true)
+        // Another managed printer, another setup's queue, and the same ones
+        // closed: by this removal, if they took the name before it.
+        for (uri, location) in [("lpd://other.local/auto", QueueInfo.marker), (printer.printURI, "Kitchen")] {
+            for accepting in [true, false] {
+                let other = QueueInfo(
+                    deviceURI: uri, location: location, shared: false, pendingJobs: 0, accepting: accepting)
+                scheduler = Scheduler(installed: original, replacement: other)
+                XCTAssertThrowsError(try tools.uninstall(queue: queue, confirmed: true, dryRun: false)) {
+                    // The user learns how to reopen a queue that stays closed.
+                    XCTAssertEqual("\($0)".contains("cupsaccept Lab_A"), !accepting, "\($0)")
+                }
+                XCTAssertEqual(steps, ["cupsreject"])
+                XCTAssertEqual(scheduler.installed, other)
+            }
+        }
+        // The same managed queue set up again is still the one to remove.
+        scheduler = Scheduler(installed: original)
+        scheduler.replacement = QueueInfo(
+            deviceURI: printer.printURI, location: QueueInfo.marker, shared: true, pendingJobs: 0,
+            accepting: false)
+        try tools.uninstall(queue: queue, confirmed: true, dryRun: false)
+        XCTAssertEqual(steps, ["cupsreject", "remove"])
+    }
+
+    func testFailedInspectionLeavesAnUnconfirmedQueueClosed() throws {
+        var tools = mock()
+        try tools.install(printer, queue: queue, setDefault: false, test: false, dryRun: false)
+        scheduler.calls = []
+        var inspections = 0
+        tools.inspect = { _ in
+            inspections += 1
+            if inspections > 1 { throw Problem("offline") }
+            return self.scheduler.installed
+        }
+        XCTAssertThrowsError(try tools.uninstall(queue: queue, confirmed: true, dryRun: false)) {
+            XCTAssertTrue("\($0)".contains("offline"), "\($0)")
+            XCTAssertTrue("\($0)".contains("cupsaccept Lab_A"), "\($0)")
+        }
+        XCTAssertEqual(steps, ["cupsreject"])
+    }
+
+    func testInterruptedRemovalReopensTheQueueItClosed() throws {
+        let tools = mock()
+        try tools.install(printer, queue: queue, setDefault: false, test: false, dryRun: false)
+        for (step, done, expected) in [
+            // The tool stops before it closes the queue.
+            ("cupsreject", false, ["cupsreject"]),
+            // While the closed queue is inspected again.
+            ("cupsreject", true, ["cupsreject", "cupsaccept"]),
+            // While its removal awaits authorization.
+            ("remove", false, ["cupsreject", "remove", "cupsaccept"]),
+        ] {
+            stop = Cancellation()
+            scheduler.calls = []
+            scheduler.interrupt = (step, done)
+            XCTAssertThrowsError(
+                try tools.uninstall(queue: queue, confirmed: true, dryRun: false, cancel: stop), step)
+            XCTAssertEqual(steps, expected, step)
+            XCTAssertEqual(scheduler.installed?.accepting, true, step)
+        }
+        // An earlier interrupt changes nothing.
+        scheduler.calls = []
+        XCTAssertThrowsError(try tools.uninstall(queue: queue, confirmed: true, dryRun: false, cancel: stop))
+        XCTAssertTrue(scheduler.calls.isEmpty)
+        // One that arrives after the deletion has nothing left to restore.
+        stop = Cancellation()
+        scheduler.interrupt = ("remove", true)
+        try tools.uninstall(queue: queue, confirmed: true, dryRun: false, cancel: stop)
+        XCTAssertEqual(steps, ["cupsreject", "remove"])
+        XCTAssertNil(scheduler.installed)
+    }
+
+    func testInterruptStopsARunningToolAndSignalsOnlyCancel() throws {
+        // The tool is outside the terminal's process group, so it is stopped here.
+        let token = Cancellation()
+        let started = Date()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { token.cancel() }
+        XCTAssertFalse(try SystemCommand("/bin/sleep", ["30"]).invoke(cancel: token))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10)
+        XCTAssertTrue(try SystemCommand("/usr/bin/true", []).invoke(cancel: Cancellation()))
+
+        // SIGINT and SIGTERM are recorded for the command instead of ending it.
+        for number in [SIGINT, SIGTERM] {
+            let signalled = Cancellation()
+            withInterrupts(signalled) {
+                kill(getpid(), number)
+                let deadline = Date() + 5
+                while !signalled.cancelled, Date() < deadline { usleep(10_000) }
+            }
+            XCTAssertTrue(signalled.cancelled)
+        }
     }
 
     func testOptionalPrintAndDefaultOnlyAfterVerification() throws {

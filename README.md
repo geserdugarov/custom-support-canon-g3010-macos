@@ -78,7 +78,7 @@ dist/g3010 uninstall --yes
 dist/g3010 bridge uninstall
 ```
 
-Pass the same `--queue NAME` used during setup if you changed it. Queue removal requires the project's marker, a recognized transport and an empty queue. It stops the queue accepting new jobs before it checks that and deletes the queue. It leaves Canon's driver in place. If you changed your default printer, select the desired default in System Settings.
+Pass the same `--queue NAME` used during setup if you changed it. Queue removal requires the project's marker, a recognized transport and an empty queue. It stops the queue accepting new jobs before it checks that and deletes the queue. A removal that fails or is interrupted reopens the queue. It leaves Canon's driver in place. If you changed your default printer, select the desired default in System Settings.
 
 A standalone app can be moved to the Trash. The package places `G3010.app` in `/Applications` and the CLI at `/usr/local/bin/g3010`. Remove those two items if you installed that package and no longer need them.
 

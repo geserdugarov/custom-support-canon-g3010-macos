@@ -62,8 +62,13 @@ public enum Command {
                     test: options.has("--test"), dryRun: options.has("--dry-run"))
             case "uninstall":
                 let options = try Options(args, values: ["--queue"], flags: ["--yes", "--dry-run"])
-                try Printing().uninstall(
-                    queue: options.queue, confirmed: options.has("--yes"), dryRun: options.has("--dry-run"))
+                let (queue, confirmed) = (try options.queue, options.has("--yes"))
+                // An interrupt must not leave the queue closed but installed.
+                let stop = Cancellation()
+                try withInterrupts(stop) {
+                    try Printing().uninstall(
+                        queue: queue, confirmed: confirmed, dryRun: options.has("--dry-run"), cancel: stop)
+                }
             default: throw Problem(usage)
             }
         }

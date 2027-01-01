@@ -204,6 +204,101 @@ final class ScannerTests: XCTestCase {
         }
     }
 
+    /// A job with these final parameters is retrieved, or cancelled first.
+    private func assertRetrieval(
+        _ accepted: Bool, of settings: ScanSettings, document: String = "", front: String = "",
+        line: UInt = #line
+    ) {
+        device.calls = []
+        device.job =
+            Fixture.job + """
+                <DocumentFinalParameters>\(document)<MediaSides><MediaFront>
+                <Resolution><Width>300</Width></Resolution>\(front)
+                </MediaFront></MediaSides></DocumentFinalParameters>
+                """
+        let note = document + front
+        if accepted {
+            XCTAssertNoThrow(try scanner.read(settings, cancel: Cancellation()), note, line: line)
+            XCTAssertEqual(device.calls.last, "RetrieveImageRequest", note, line: line)
+        } else {
+            XCTAssertThrowsError(try scanner.read(settings, cancel: Cancellation()), note, line: line)
+            XCTAssertEqual(
+                device.calls, ["GetScannerElementsRequest", "CreateScanJobRequest", "CancelJobRequest"],
+                note, line: line)
+        }
+    }
+
+    func testSubstitutedColorModeCancelsBeforeRetrieval() throws {
+        // Gray is made from a color reply. Nothing makes color from gray.
+        let cases: [(ScanColor, String, Bool)] = [
+            (.color, "RGB24", true), (.color, " RGB24\n", true), (.color, "Grayscale8", false),
+            (.color, "BlackAndWhite1", false), (.color, "RGB48", false), (.color, "", false),
+            (.gray, "Grayscale8", true), (.gray, "RGB24", true), (.gray, "BlackAndWhite1", false),
+            (.gray, "Grayscale4", false),
+        ]
+        for (requested, reported, accepted) in cases {
+            let mode = "<ColorProcessing>\(reported)</ColorProcessing>"
+            assertRetrieval(accepted, of: try ScanSettings(color: requested), front: mode)
+        }
+        let twice = "<ColorProcessing>RGB24</ColorProcessing><ColorProcessing>RGB24</ColorProcessing>"
+        assertRetrieval(false, of: try ScanSettings(), front: twice)
+        let nested = "<ColorProcessing><x>RGB24</x></ColorProcessing>"
+        assertRetrieval(false, of: try ScanSettings(), front: nested)
+    }
+
+    func testScaledOrRotatedPageCancelsBeforeRetrieval() throws {
+        func scaling(_ width: Int, _ height: Int?) -> String {
+            let second = height.map { "<ScalingHeight>\($0)</ScalingHeight>" } ?? ""
+            return "<Scaling><ScalingWidth>\(width)</ScalingWidth>\(second)</Scaling>"
+        }
+        let cases = [
+            (scaling(100, 100) + "<Rotation>0</Rotation>", true), (scaling(100, 100), true),
+            ("<Rotation> 0 </Rotation>", true),
+            // Twice the size is four times the pixels of the requested page.
+            (scaling(200, 200), false), (scaling(100, 50), false), (scaling(99, 100), false),
+            (scaling(100, nil), false), ("<Scaling/>", false), (scaling(100, 100) + scaling(100, 100), false),
+            ("<Rotation>90</Rotation>", false), ("<Rotation>180</Rotation>", false),
+            ("<Rotation>270</Rotation>", false), ("<Rotation/>", false),
+            ("<Rotation>0</Rotation><Rotation>0</Rotation>", false),
+        ]
+        for (transform, accepted) in cases {
+            assertRetrieval(accepted, of: try ScanSettings(), document: transform)
+        }
+    }
+
+    func testAnnouncedFrameReachesTheConverter() throws {
+        // 7, 7, 333 and 333 mils in the ticket, in 340 mils of input media.
+        let settings = try ScanSettings(
+            format: .png, region: ScanRegion(x: 2, y: 2, width: 100, height: 100))
+        func region(_ offset: Int, _ size: Int) -> String {
+            """
+            <ScanRegion>
+            <ScanRegionXOffset>\(offset)</ScanRegionXOffset><ScanRegionYOffset>\(offset)</ScanRegionYOffset>
+            <ScanRegionWidth>\(size)</ScanRegionWidth><ScanRegionHeight>\(size)</ScanRegionHeight>
+            </ScanRegion>
+            """
+        }
+        // 101 pixels are that media a pixel short, and the page rounded up.
+        device.retrieve = { Fixture.multipart(try Fixture.sample(width: 101, height: 101)) }
+        let cases: [(String, ScanFrame?, Int)] = [
+            (region(0, 340), .media, 99), (region(7, 333), .selection, 100), ("", nil, 100),
+        ]
+        for (reported, frame, side) in cases {
+            assertRetrieval(true, of: settings, front: reported)
+            let image = try scanner.read(settings, cancel: Cancellation())
+            XCTAssertEqual(image.reported, frame, reported)
+            XCTAssertEqual(image.bedInMils, Platen(width: 8500, height: 11680, minWidth: 10, minHeight: 10))
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(image.convert() as CFData, nil))
+            let page = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            XCTAssertEqual([page.width, page.height], [side, side], reported)
+        }
+        // Within a pixel of the bed's origin the selection is also the media:
+        // 334 mils from 3, in 337 mils of input media.
+        let flush = try ScanSettings(region: ScanRegion(x: 1, y: 1, width: 100, height: 100))
+        assertRetrieval(true, of: flush, front: region(3, 334))
+        XCTAssertNil(try scanner.read(flush, cancel: Cancellation()).reported)
+    }
+
     func testInterruptedCreationCancelsExactlyOnce() {
         let cancellation = Cancellation()
         device.onCreate = { cancellation.cancel() }

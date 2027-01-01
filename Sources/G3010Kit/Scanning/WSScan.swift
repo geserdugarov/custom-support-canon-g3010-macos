@@ -103,23 +103,38 @@ struct WSJob: Equatable {
 struct WSTicket {
     let xml: String
     let regionInMils: ScanRegion
+    let bed: Platen
     let dpi: Int
+    let color: ScanColor
 
-    func validateFinalParameters(in response: Element) throws {
-        // MustHonor covers devices that omit the final parameters. If the
-        // scanner reports its settings, verify them before retrieval.
-        guard response["DocumentFinalParameters"] != nil else { return }
-        let front = try response.required("DocumentFinalParameters")
-            .required("MediaSides").required("MediaFront")
+    /// Verify the settings that the scanner reports before retrieval. The
+    /// result is the frame it announced, where its region names only one.
+    func validateFinalParameters(in response: Element) throws -> ScanFrame? {
+        // MustHonor covers devices that omit the final parameters.
+        guard let final = try response.optional("DocumentFinalParameters") else { return nil }
+        // The converter has no geometry for a resized or turned page.
+        if let scaling = try final.optional("Scaling") {
+            guard try scaling.number("ScalingWidth") == 100, try scaling.number("ScalingHeight") == 100
+            else { throw Problem("The scanner scaled the page, which is unsupported.") }
+        }
+        guard try final.number("Rotation", fallback: 0) == 0 else {
+            throw Problem("The scanner rotated the page, which is unsupported.")
+        }
+        let front = try final.required("MediaSides").required("MediaFront")
         let resolution = try front.required("Resolution")
         let width = try resolution.number("Width")
         // WS-Scan defines an omitted Height as equal to Width.
         guard width == dpi, try resolution.number("Height", fallback: width) == dpi else {
             throw Problem("The scanner did not honor the requested \(dpi) dpi resolution.")
         }
+        // Gray is made from color after the scan. Nothing restores color.
+        let mode = front["ColorProcessing"] == nil ? nil : try front.scalar("ColorProcessing").text
+        let usable = color == .gray ? ScanColor.allCases : [color]
+        guard mode == nil || usable.contains(where: { $0.protocolName == mode }) else {
+            throw Problem("The scanner did not honor the requested \(color.rawValue) mode.")
+        }
         // A scanner that cannot fulfill a region reports the one it will use.
-        guard front["ScanRegion"] != nil else { return }
-        let area = try front.required("ScanRegion")
+        guard let area = try front.optional("ScanRegion") else { return nil }
         let used = try ScanRegion(
             x: area.number("ScanRegionXOffset", fallback: 0),
             y: area.number("ScanRegionYOffset", fallback: 0),
@@ -142,6 +157,9 @@ struct WSTicket {
             spans(used.x, used.width, from: 0, r.x + r.width)
             && spans(used.y, used.height, from: 0, r.y + r.height)
         guard kept || media else { throw Problem("The scanner changed the requested scan area.") }
+        // A selection within a pixel of the bed's origin is both. The size
+        // of the image then has to tell them apart.
+        return kept == media ? nil : kept ? .selection : .media
     }
 }
 
@@ -230,8 +248,12 @@ struct ScannerProfile: Equatable {
                 <w:Width>\(r.x + r.width)</w:Width><w:Height>\(r.y + r.height)</w:Height>
               </w:InputMediaSize></w:InputSize>
               <w:InputSource>Platen</w:InputSource>
+              <w:Scaling w:MustHonor="true">
+                <w:ScalingWidth>100</w:ScalingWidth><w:ScalingHeight>100</w:ScalingHeight>
+              </w:Scaling>
+              <w:Rotation w:MustHonor="true">0</w:Rotation>
               <w:MediaSides><w:MediaFront>
-                <w:ColorProcessing>\(settings.color.protocolName)</w:ColorProcessing>
+                <w:ColorProcessing w:MustHonor="true">\(settings.color.protocolName)</w:ColorProcessing>
                 <w:Resolution w:MustHonor="true">
                   <w:Width>\(settings.dpi)</w:Width><w:Height>\(settings.dpi)</w:Height>
                 </w:Resolution>
@@ -245,6 +267,6 @@ struct ScannerProfile: Equatable {
             </w:DocumentParameters>
             </w:ScanTicket>
             """
-        return WSTicket(xml: xml, regionInMils: r, dpi: settings.dpi)
+        return WSTicket(xml: xml, regionInMils: r, bed: platen, dpi: settings.dpi, color: settings.color)
     }
 }

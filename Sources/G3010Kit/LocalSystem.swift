@@ -69,8 +69,10 @@ struct SystemCommand: Equatable {
         self.arguments = arguments
     }
 
+    /// The tool runs in its own process group, out of reach of an interrupt
+    /// from the terminal. Pass on the one that `cancel` has recorded.
     @discardableResult
-    func invoke(quiet: Bool = false) throws -> Bool {
+    func invoke(quiet: Bool = false, cancel: Cancellation? = nil) throws -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
@@ -79,12 +81,16 @@ struct SystemCommand: Equatable {
             process.standardError = FileHandle.nullDevice
         }
         try process.run()
+        while let cancel, process.isRunning {
+            if cancel.cancelled { process.terminate() }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
         process.waitUntilExit()
         return process.terminationReason == .exit && process.terminationStatus == 0
     }
 
-    func run() throws {
-        guard try invoke() else {
+    func run(cancel: Cancellation? = nil) throws {
+        guard try invoke(cancel: cancel) else {
             throw Problem("\(URL(fileURLWithPath: path).lastPathComponent) failed. Review the message above.")
         }
     }

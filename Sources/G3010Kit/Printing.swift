@@ -3,7 +3,8 @@ import Foundation
 struct Printing {
     var inspect: (QueueName) throws -> QueueInfo? = CUPS.inspect
     var available: (String) -> Bool = FileManager.default.isReadableFile
-    var execute: (SystemCommand) throws -> Void = { try $0.run() }
+    /// An interrupt that the token records ends the command early.
+    var execute: (SystemCommand, Cancellation?) throws -> Void = { try $0.run(cancel: $1) }
     var report: (String) -> Void = { print($0) }
 
     private static let defaults = [
@@ -59,7 +60,7 @@ struct Printing {
         }
         guard driver else { throw Problem(dependency) }
         guard testReady else { throw Problem("Missing test page at \(CUPS.testPage).") }
-        try execute(configure)
+        try execute(configure, nil)
         guard let actual = try inspect(queue), actual.managed, printer.matches(actual.deviceURI),
             actual.shared == false
         else {
@@ -68,13 +69,18 @@ struct Printing {
             )
         }
         report("Verified \(name) in CUPS.")
-        if setDefault { try execute(admin(["-d", name])) }
+        if setDefault { try execute(admin(["-d", name]), nil) }
         if test {
-            try execute(SystemCommand("/usr/bin/lp", Self.local + ["-d", name] + options + [CUPS.testPage]))
+            let page = Self.local + ["-d", name] + options + [CUPS.testPage]
+            try execute(SystemCommand("/usr/bin/lp", page), nil)
         }
     }
 
-    func uninstall(queue: QueueName, confirmed: Bool, dryRun: Bool) throws {
+    /// An interrupt that `cancel` records stops the removal between its
+    /// steps, or ends the step that is running.
+    func uninstall(
+        queue: QueueName, confirmed: Bool, dryRun: Bool, cancel: Cancellation = Cancellation()
+    ) throws {
         guard let current = try check(queue) else {
             report("\(queue) is already absent.")
             return
@@ -87,28 +93,52 @@ struct Printing {
         guard let accepting = current.accepting else {
             throw Problem("Cannot read whether \(queue) accepts jobs. Try again.")
         }
-        // Removal also deletes the queue's jobs. Close the queue first, so a
-        // job sent after the check above is refused or counted below.
-        if accepting { try execute(gate(queue, open: false)) }
+        func proceed() throws {
+            if cancel.cancelled { throw Problem("Interrupted. \(queue) was not removed.") }
+        }
         do {
+            try proceed()
+            // Removal also deletes the queue's jobs. Close the queue first, so a
+            // job sent after the check above is refused or counted below.
+            if accepting { try execute(gate(queue, open: false), cancel) }
+            try proceed()
             guard let closed = try check(queue) else {
                 report("\(queue) is already absent.")
                 return
             }
+            // Another setup can put its own queue under this name meanwhile.
+            guard closed.deviceURI == current.deviceURI else {
+                throw Problem("\(queue) changed during removal. Nothing was removed.")
+            }
             guard closed.accepting == false else {
                 throw Problem("Cannot stop new jobs for \(queue). Nothing was removed.")
             }
-            try execute(admin(["-x", queue.description]))
+            try proceed()
+            try execute(admin(["-x", queue.description]), cancel)
             guard try inspect(queue) == nil else { throw Problem("CUPS still reports \(queue).") }
-        } catch let original {
+        } catch let failure {
             // Only reopen a queue that this removal closed.
-            guard accepting else { throw original }
-            do { try execute(gate(queue, open: true)) } catch {
-                throw Problem(
-                    "\(original) If \(queue) remains, it rejects new jobs until you run cupsaccept \(queue).")
-            }
-            throw original
+            guard accepting else { throw failure }
+            try reopen(queue, closed: current, after: failure)
+            throw failure
         }
         report("Removed \(queue).")
+    }
+
+    /// Reopen the queue that a failed removal closed. A queue that took its
+    /// name meanwhile is not this one's to change, whoever closed it.
+    private func reopen(_ queue: QueueName, closed original: QueueInfo, after failure: Error) throws {
+        let manual = Problem(
+            "\(failure) If \(queue) remains, it rejects new jobs until you run cupsaccept \(queue).")
+        let present: QueueInfo?
+        do { present = try inspect(queue) } catch { throw manual }
+        guard let present, present.accepting != true else { return }
+        guard present.managed, present.deviceURI == original.deviceURI else {
+            throw Problem(
+                "\(failure) Another queue now has this name and was left as it is. "
+                    + "If it should accept jobs, run cupsaccept \(queue).")
+        }
+        // The interrupt that stopped the removal does not stop its repair.
+        do { try execute(gate(queue, open: true), nil) } catch { throw manual }
     }
 }

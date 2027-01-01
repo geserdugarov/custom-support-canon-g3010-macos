@@ -44,12 +44,14 @@ struct WSScanner {
         do {
             let job = try WSJob(creation)
             try cancel.check()
-            try ticket.validateFinalParameters(in: creation)
+            let reported = try ticket.validateFinalParameters(in: creation)
             let (response, multipart) = try send(.retrieve, job.retrieval, cancel: cancel)
             guard let multipart else { throw Problem("Missing WS-Scan image attachment.") }
             try cancel.check()
             let bytes = try multipart.resolve(response)
-            return ScanImage(bytes: bytes, settings: settings, regionInMils: ticket.regionInMils)
+            return ScanImage(
+                bytes: bytes, settings: settings, regionInMils: ticket.regionInMils,
+                bedInMils: ticket.bed, reported: reported)
         } catch {
             // A separate, short request can still reach the scanner when
             // the user has already interrupted the retrieval connection.
