@@ -23,7 +23,9 @@ enum RasterFile {
 
     /// A PNG is its signature and whole chunks through IEND. A chunk holds
     /// its length, type, data and a checksum of the type and data. The first
-    /// one is the header, and the IDAT chunks together hold the rows.
+    /// one is the header, and the IDAT chunks together hold the rows. They
+    /// follow each other with no other chunk in between. Image I/O reads the
+    /// rows of an IDAT chunk that comes after another chunk as black.
     private static func png(_ file: UnsafeRawBufferPointer) -> Bool {
         let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
         guard file.prefix(8).elementsEqual(signature) else { return false }
@@ -31,6 +33,8 @@ enum RasterFile {
         var offset = 8
         var lines: [(count: Int, bytes: Int)]?
         var rows: [UnsafeRawBufferPointer] = []
+        // Whether a chunk of another type has followed the image data.
+        var closed = false
         while file.count - offset >= 12 {
             let length = Int(number(offset))
             guard length <= file.count - offset - 12 else { return false }
@@ -45,10 +49,13 @@ enum RasterFile {
                 }
                 lines = described
             } else if checked.prefix(4).elementsEqual("IDAT".utf8) {
+                guard !closed else { return false }
                 rows.append(data)
             } else if checked.prefix(4).elementsEqual("IEND".utf8) {
                 guard end + 4 == file.count, let lines else { return false }
                 return inflates(rows, to: lines)
+            } else {
+                closed = !rows.isEmpty
             }
             offset = end + 4
         }

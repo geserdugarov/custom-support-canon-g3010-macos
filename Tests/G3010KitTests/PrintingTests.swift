@@ -540,40 +540,47 @@ final class PrintingTests: XCTestCase {
         XCTAssertTrue(scheduler.calls.isEmpty)
     }
 
-    func testDefaultPrinterFollowsTheOrderOfTheCUPSLibrary() {
+    func testDefaultPrinterIsTheOneThatTheCUPSLibraryResolves() {
         /// The scheduler's default is Lab_A, which the library gives as well
-        /// unless a variable or the printer last used names another. It
-        /// resolves no destination where none is given here.
+        /// unless a variable or the printer last used names another.
+        /// `resolved` is the printer that it ends up with.
         func chosen(
             _ environment: [String: String] = [:], library: String? = "Lab_A", user: String? = nil,
-            system: String? = nil, resolved: String? = nil
+            system: String? = nil, resolved: String?
         ) -> DefaultPrinter {
             DefaultPrinter.effective(
                 environment: environment, library: library, scheduler: "Lab_A", resolved: resolved,
                 options: [("~/.cups/lpoptions", user), ("/etc/cups/lpoptions", system)])
         }
+        let home = DefaultPrinter.Source.options("~/.cups/lpoptions")
         let scheduler = DefaultPrinter(name: "Lab_A", source: .scheduler)
-        XCTAssertEqual(chosen(), scheduler)
-        // LPDEST counts before PRINTER, and both before anything else. An
-        // instance follows the name after a slash.
+        XCTAssertEqual(chosen(resolved: "Lab_A"), scheduler)
+        // LPDEST counts before PRINTER, and both before anything else. The
+        // printer is the one that the library found by that name.
         XCTAssertEqual(
             chosen(
-                ["LPDEST": "Office/draft", "PRINTER": "Other"], library: "Office/draft", user: "Default Home"),
+                ["LPDEST": "office/draft", "PRINTER": "Other"], library: "office/draft", user: "Default Home",
+                resolved: "Office"),
             DefaultPrinter(name: "Office", source: .environment("LPDEST")))
         XCTAssertEqual(
-            chosen(["PRINTER": "Other"], library: "Other", user: "Default Home"),
+            chosen(["PRINTER": "Other"], library: "Other", user: "Default Home", resolved: "Other"),
             DefaultPrinter(name: "Other", source: .environment("PRINTER")))
-        XCTAssertEqual(chosen(["PRINTER": "lp"], user: "Default Home").source, .options("~/.cups/lpoptions"))
-        XCTAssertEqual(chosen(["PRINTER": "lp"]), scheduler)
         XCTAssertEqual(
-            chosen(["LPDEST": "lp"], library: "lp"),
-            DefaultPrinter(name: "lp", source: .environment("LPDEST")))
+            chosen(["PRINTER": "lp"], user: "Default Home", resolved: "Home"),
+            DefaultPrinter(name: "Home", source: home))
+        XCTAssertEqual(chosen(["PRINTER": "lp"], resolved: "Lab_A"), scheduler)
+        // A variable that names no printer of the scheduler leaves none.
+        XCTAssertEqual(
+            chosen(["LPDEST": "lp"], library: "lp", resolved: nil),
+            DefaultPrinter(name: nil, source: .environment("LPDEST")))
         // The printer last used counts before the lpoptions files. The
         // library gives it in the place of the scheduler's default.
         XCTAssertEqual(
-            chosen(library: "Office", user: "Default Home"), DefaultPrinter(name: "Office", source: .lastUsed)
-        )
-        XCTAssertEqual(chosen(library: "lab_a"), scheduler)
+            chosen(library: "Office", user: "Default Home", resolved: "Office"),
+            DefaultPrinter(name: "Office", source: .lastUsed))
+        XCTAssertEqual(
+            chosen(library: "Gone", resolved: nil), DefaultPrinter(name: nil, source: .lastUsed))
+        XCTAssertEqual(chosen(library: "lab_a", resolved: "Lab_A"), scheduler)
         // The printer last used can be the scheduler's default, and the
         // library gives one name for both. It reads no Default line then, and
         // ends up with that printer where a line names another. Without a
@@ -589,30 +596,82 @@ final class PrintingTests: XCTestCase {
         for resolved in ["Office", "office", nil] {
             XCTAssertEqual(
                 chosen(user: "Default Office", resolved: resolved),
-                DefaultPrinter(name: "Office", source: .options("~/.cups/lpoptions")), resolved ?? "none")
+                DefaultPrinter(name: resolved, source: home), resolved ?? "none")
         }
         // A line that names the scheduler's default names the same printer.
         XCTAssertEqual(
-            chosen(user: "Default lab_a", resolved: "Lab_A"),
-            DefaultPrinter(name: "lab_a", source: .options("~/.cups/lpoptions")))
-        XCTAssertEqual(chosen(resolved: "Lab_A"), scheduler)
+            chosen(user: "Default lab_a", resolved: "Lab_A"), DefaultPrinter(name: "Lab_A", source: home))
         // The user's file counts before the system's, and in each the first
         // Default line with a value. Options can follow the destination.
         let user =
             "# Default No\nDest Home sides=two-sided\nDefault\n  default\t Home/fast copies=2\nDefault Late\n"
         XCTAssertEqual(
-            chosen(user: user, system: "Default Work"),
-            DefaultPrinter(name: "Home", source: .options("~/.cups/lpoptions")))
+            chosen(user: user, system: "Default Work", resolved: "Home"),
+            DefaultPrinter(name: "Home", source: home))
         XCTAssertEqual(
-            chosen(user: "Dest Home copies=2\nDefault\n", system: "Dest Work\nDefault Work\n"),
+            chosen(
+                user: "Dest Home copies=2\nDefault\n", system: "Dest Work\nDefault Work\n", resolved: "Work"),
             DefaultPrinter(name: "Work", source: .options("/etc/cups/lpoptions")))
-        XCTAssertEqual(chosen(user: "", system: "Dest Work\nDefaults Work\n"), scheduler)
-        XCTAssertNil(DefaultPrinter.named(in: "Default /fast\nDefault Late"))
+        XCTAssertEqual(chosen(user: "", system: "Dest Work\nDefaults Work\n", resolved: "Lab_A"), scheduler)
+        // The library has the last word on the printer. A line that it reads
+        // and that is read otherwise here, or not at all, still names the
+        // printer that the library ends up with, from one of the files.
+        XCTAssertEqual(
+            chosen(user: "Default Home", system: "Default Work", resolved: "Office"),
+            DefaultPrinter(name: "Office", source: home))
+        XCTAssertEqual(
+            chosen(user: "Dest Home\n", resolved: "Office"), DefaultPrinter(name: "Office", source: home))
+        XCTAssertEqual(
+            chosen(system: "", resolved: "Office"),
+            DefaultPrinter(name: "Office", source: .options("/etc/cups/lpoptions")))
+        XCTAssertEqual(
+            chosen(user: "", system: "", resolved: "Office"),
+            DefaultPrinter(name: "Office", source: .options("~/.cups/lpoptions or /etc/cups/lpoptions")))
+        // Without a file only the scheduler is left to name it, and a
+        // printer that the library does not find is none.
+        XCTAssertEqual(chosen(resolved: "Office"), DefaultPrinter(name: "Office", source: .scheduler))
+        XCTAssertEqual(chosen(resolved: nil), DefaultPrinter(name: nil, source: .scheduler))
+        XCTAssertEqual(
+            chosen(user: "Dest Home\n", resolved: nil), DefaultPrinter(name: nil, source: .scheduler))
         // Without any default there is no printer to name.
         XCTAssertEqual(
             DefaultPrinter.effective(
                 environment: [:], library: nil, scheduler: nil, resolved: nil, options: []),
             DefaultPrinter(name: nil, source: .scheduler))
+        XCTAssertEqual(
+            DefaultPrinter.effective(
+                environment: [:], library: nil, scheduler: nil, resolved: "Office",
+                options: [("~/.cups/lpoptions", "Default Office")]),
+            DefaultPrinter(name: "Office", source: home))
+    }
+
+    func testDefaultLineIsReadAsTheCUPSLibraryReadsIt() {
+        // A Default line without a value is passed over, also where blanks
+        // follow the word, and the next one counts.
+        let passed = "Default  \nDefault Office\n"
+        XCTAssertEqual(DefaultPrinter.named(in: passed), "Office")
+        XCTAssertEqual(
+            DefaultPrinter.named(in: "Default\nDefault \t \nDEFAULT\tOffice/draft copies=2"), "Office")
+        XCTAssertEqual(DefaultPrinter.named(in: "\t default   Office\tcopies=2 \nDefault Late"), "Office")
+        // The library resolves that printer, and the scheduler's default is
+        // not reported in its place.
+        let chosen = DefaultPrinter.effective(
+            environment: [:], library: "Lab_A", scheduler: "Lab_A", resolved: "Office",
+            options: [("~/.cups/lpoptions", passed), ("/etc/cups/lpoptions", nil)])
+        XCTAssertEqual(chosen, DefaultPrinter(name: "Office", source: .options("~/.cups/lpoptions")))
+        // A line ends with a return, a line feed or both.
+        XCTAssertEqual(DefaultPrinter.named(in: "Dest Home\r\nDefault Office\r\nDefault Late\r\n"), "Office")
+        XCTAssertEqual(DefaultPrinter.named(in: "Dest Home\rDefault Office\rDefault Late"), "Office")
+        // A # starts a comment, unless a backslash precedes it.
+        XCTAssertEqual(DefaultPrinter.named(in: "Default Office#1"), "Office")
+        XCTAssertEqual(DefaultPrinter.named(in: "Default Office # Default Late"), "Office")
+        XCTAssertEqual(DefaultPrinter.named(in: "Default # Office\nDefault Late"), "Late")
+        XCTAssertEqual(DefaultPrinter.named(in: "#Default Office\n # Default Other\nDefault Late"), "Late")
+        XCTAssertEqual(DefaultPrinter.named(in: "Default Office\\#1"), "Office#1")
+        // A line that names an instance alone counts, and names no printer.
+        XCTAssertNil(DefaultPrinter.named(in: "Default /fast\nDefault Late"))
+        XCTAssertNil(DefaultPrinter.named(in: "Defaults Office\nDest Default\nDefaultOffice"))
+        XCTAssertNil(DefaultPrinter.named(in: ""))
     }
 
     func testPreflightAndDryRunHaveNoSideEffects() throws {

@@ -200,6 +200,10 @@ private struct JPEGFrame {
 
     /// The number of components, then the identifier and the two tables of
     /// each one, and three bytes that a sequential scan leaves at 0, 63 and 0.
+    /// The components of a scan come in the order that the frame gives them.
+    /// Image I/O reads a strip of a TIFF whose scan names two of them in the
+    /// other order with those two colors exchanged, next to strips that keep
+    /// theirs. Such a scan is none of this frame.
     /// The quantization table that the frame names for a component has to be
     /// among the `quantized` ones by now. One that follows is too late. The
     /// first coefficient of a block has up to 11 bits where a sample has
@@ -218,12 +222,15 @@ private struct JPEGFrame {
         // A unit holds a block of 8 × 8 samples for each sampling factor of
         // every component, over the area of the largest ones.
         var scan = JPEGScan(units: blocks(width, across) * blocks(height, down))
+        // The place in the frame of the component before this one.
+        var previous = -1
         for item in 0..<count {
             let tables = segment[2 + 2 * item]
             guard let index = components.firstIndex(where: { $0.id == segment[1 + 2 * item] }),
-                !components[index].scanned, quantized.contains(components[index].table),
+                index > previous, !components[index].scanned, quantized.contains(components[index].table),
                 tables >> 4 <= 3, tables & 15 <= 3, largest[Int(tables >> 4)] <= (depth == 8 ? 11 : 15)
             else { return nil }
+            previous = index
             components[index].scanned = true
             let component = components[index]
             var part = component.across * component.down

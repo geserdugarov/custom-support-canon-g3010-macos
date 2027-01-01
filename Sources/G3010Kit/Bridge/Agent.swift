@@ -82,44 +82,76 @@ struct Agent {
         try bootout()
     }
 
-    /// Stop the agent that a query has found, and wait until launchd holds
-    /// none.
-    private func bootout() throws {
-        try requestStop()
-        try awaitGone()
+    /// What launchctl has said of an agent that it was asked to stop.
+    private enum Stop {
+        /// launchd took the request. The agent is gone, or on its way out.
+        case taken
+        /// launchctl ended with an error or by a signal. launchd can have
+        /// taken the request all the same, and no query has told yet.
+        case unconfirmed
+        /// launchctl ended like that, and the agent was still loaded when
+        /// the time to stop was up. It stays.
+        case refused
     }
 
-    /// Ask launchd to stop the agent. It does so after it has answered.
-    private func requestStop() throws {
-        guard try launch(["bootout", target], false) == 0 else {
-            throw Problem("Cannot stop the AirScan agent.")
+    /// Stop the agent that a query has found, and wait until launchd holds
+    /// none. launchd can take the request while launchctl ends with an error
+    /// or by a signal. The agent is then loaded only until it has stopped,
+    /// so one query that still finds it does not tell that it stays. It is
+    /// awaited like any agent that stops, and counts as one that could not
+    /// be stopped when the time for that is up. `note` learns how far the
+    /// request got, also where this ends with an error.
+    private func bootout(_ note: (Stop) -> Void = { _ in }) throws {
+        if try requestStop() {
+            note(.taken)
+            try awaitGone()
+        } else {
+            note(.unconfirmed)
+            guard try gone() else {
+                note(.refused)
+                throw Problem("Cannot stop the AirScan agent.")
+            }
+            note(.taken)
         }
     }
 
+    /// Ask launchd to stop the agent. It does so after it has answered. Only
+    /// an exit status of 0 says that it took the request.
+    private func requestStop() throws -> Bool {
+        try launch(["bootout", target], false) == 0
+    }
+
     /// Wait until launchd holds no agent, once it has taken the request to
-    /// stop one. Such an agent does not stay, so a query that still finds it
-    /// says only that it is not gone yet, and a query that fails says nothing
-    /// about it. The next query follows either, until the time to stop is up.
+    /// stop one.
     private func awaitGone() throws {
+        guard try gone() else { throw Problem("The AirScan agent is still stopping.") }
+    }
+
+    /// Ask launchd whether it holds no agent any more, until it says so or
+    /// the time to stop is up. An agent that it is stopping does not stay,
+    /// so a query that still finds it says only that it is not gone yet, and
+    /// a query that fails says nothing about it. The next query follows
+    /// either. The result is false when the last one still found the agent.
+    private func gone() throws -> Bool {
         var failure: Error?
         for _ in 0..<Self.stopQueries {
             do {
-                if try !loaded() { return }
+                if try !loaded() { return true }
                 failure = nil
             } catch { failure = error }
             pause(0.2)
         }
-        throw failure ?? Problem("The AirScan agent is still stopping.")
+        if let failure { throw failure }
+        return false
     }
 
     /// Take back an agent that this command has loaded. launchd can fail one
     /// query of the agent's state and answer the next. A first query that
     /// fails has stopped nothing, so it is asked once more, and the agent
-    /// that the second one finds is stopped like any other. launchctl can
-    /// also stop the agent and end with an error, and the wait for an agent
-    /// that stops can end before a query has found it gone. One more query
-    /// tells whether it is. The agent counts as loaded while no query says
-    /// otherwise.
+    /// that the second one finds is stopped like any other. The wait for an
+    /// agent that stops can end before a query has found it gone. One more
+    /// query tells whether it is. The agent counts as loaded while no query
+    /// says otherwise.
     private func unloadOrConfirmGone() throws {
         let present: Bool
         do { present = try loaded() } catch { present = try loaded() }
@@ -173,16 +205,13 @@ struct Agent {
         if cancel.cancelled { throw Problem("Interrupted. The AirScan agent was not changed.") }
         // The files that the installation has replaced, once it has begun to.
         var replaced: Set<AgentFiles.Part>?
-        // Whether launchd has taken the request to stop the previous agent.
-        var stopped = false
+        // What launchctl has said of the previous agent, once it was asked
+        // to stop that one.
+        var stop: Stop?
         do {
             // The wait for the agent to be gone can end without an answer,
             // so this is taken back like the steps after it.
-            if running, try loaded() {
-                try requestStop()
-                stopped = true
-                try awaitGone()
-            }
+            if running, try loaded() { try bootout { stop = $0 } }
             if cancel.cancelled { throw Problem("Interrupted before the AirScan agent was replaced.") }
             // A foreground bridge for the same printer can answer the UUID
             // probe. Check for a conflicting listener after bootout.
@@ -200,16 +229,22 @@ struct Agent {
                     try files.restore(previous, executable: backup, only: replaced)
                 }
                 // The previous agent is started where launchd holds none. One
-                // that could not be stopped is still loaded, with its files.
-                // One that launchd is stopping is loaded only until it has
+                // that launchd is stopping is loaded only until it has
                 // stopped, and nothing would start it after that. A query
                 // that finds it is therefore no reason to leave it. It is
-                // awaited again, and started once it is gone.
-                if stopped {
+                // awaited again, and started once it is gone. Where launchctl
+                // did not say whether launchd took the request, the same
+                // wait tells. An agent that is still loaded at its end was
+                // not stopped, and stays with its files, like one that
+                // nothing has asked launchd to stop.
+                switch stop {
+                case .taken:
                     try awaitGone()
                     try bootstrap()
-                } else if running, try !loaded() {
-                    try bootstrap()
+                case .unconfirmed:
+                    if try gone() { try bootstrap() }
+                case .refused, nil:
+                    if running, try !loaded() { try bootstrap() }
                 }
             } catch {
                 throw Problem(

@@ -128,7 +128,8 @@ struct WSTicket {
     let color: ScanColor
 
     /// Verify the settings that the scanner reports before retrieval. The
-    /// result is the frame it announced, where its region names only one.
+    /// result is the frame it announced, where the area it reports names
+    /// only one. That area is its region, or its input media without one.
     func validateFinalParameters(in response: Element) throws -> ScanFrame? {
         // MustHonor covers devices that omit the final parameters.
         guard let final = try response.optional("DocumentFinalParameters") else { return nil }
@@ -154,12 +155,22 @@ struct WSTicket {
             throw Problem("The scanner did not honor the requested \(color.rawValue) mode.")
         }
         // A scanner that cannot fulfill a region reports the one it will use.
-        guard let area = try front.optional("ScanRegion") else { return nil }
-        let used = try ScanRegion(
-            x: area.number("ScanRegionXOffset", fallback: 0),
-            y: area.number("ScanRegionYOffset", fallback: 0),
-            width: area.number("ScanRegionWidth"), height: area.number("ScanRegionHeight"),
-            unitsPerInch: 1000)
+        // WS-Scan defines a region that is left out as the whole input media
+        // from its origin, so the size of that media is then the area. Media
+        // whose size the scanner detects, or leaves out too, names none.
+        let used: ScanRegion
+        if let area = try front.optional("ScanRegion") {
+            used = try ScanRegion(
+                x: area.number("ScanRegionXOffset", fallback: 0),
+                y: area.number("ScanRegionYOffset", fallback: 0),
+                width: area.number("ScanRegionWidth"), height: area.number("ScanRegionHeight"),
+                unitsPerInch: 1000)
+        } else if let input = try final.optional("InputSize")?.optional("InputMediaSize") {
+            used = try ScanRegion(
+                width: input.number("Width"), height: input.number("Height"), unitsPerInch: 1000)
+        } else {
+            return nil
+        }
         // The scanner's own pixel grid can move an edge by one pixel.
         let pixel = 1000 / dpi
         func spans(_ offset: Int, _ length: Int, from origin: Int, _ size: Int, short: Int = 0) -> Bool {

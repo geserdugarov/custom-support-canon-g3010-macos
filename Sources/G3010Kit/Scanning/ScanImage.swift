@@ -127,14 +127,21 @@ struct ScanImage {
             // A reply that is shorter than the unscanned strip allows has
             // lost part of the page. The strip is allowed once, for the
             // length that was asked for. What clipping took counts as lost.
-            let least = ScanRegion.least(of: requested(asked), kept: size, unitsPerInch: settings.dpi)
-            // Without a margin a short reply starts at the same pixel either way.
-            // No media is longer than the bed at this resolution, whose far
-            // edge rounds to a pixel. A longer reply has another resolution.
+            func least(of kept: Int) -> Int {
+                ScanRegion.least(of: requested(asked), kept: kept, unitsPerInch: settings.dpi)
+            }
+            // Without a margin a short reply starts at the same pixel either
+            // way. Behind a margin the media can be a pixel short, which its
+            // rounded edge explains. That pixel is one of the page, so the
+            // page that is cropped from the media keeps the same least
+            // length as one that the scanner cropped. No media is longer
+            // than the bed at this resolution, whose far edge rounds to a
+            // pixel. A longer reply has another resolution.
             let fits =
-                origin < extent && extent >= (origin == 0 ? least : end - 1) && extent <= pixels(bed) + 1
+                extent >= origin + least(of: end - origin) && (origin == 0 || extent >= end - 1)
+                && extent <= pixels(bed) + 1
             let media = fits ? origin..<min(end, extent) : nil
-            let page = (least...(size + 1)).contains(extent) ? 0..<min(size, extent) : nil
+            let page = (least(of: size)...(size + 1)).contains(extent) ? 0..<min(size, extent) : nil
             // The media length is evidence of whole media only where a cropped
             // page has another length, even if the offset rounds to no pixels.
             return (media, page, extent == end && end != size)

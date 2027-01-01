@@ -121,6 +121,26 @@ extension ScanFixtures {
         return Data(output)
     }
 
+    /// The chunks of a PNG after its signature, each with its type and all
+    /// of its bytes from the length through the checksum.
+    static func chunks(of file: Data) -> [(type: String, bytes: Data)] {
+        var (chunks, offset): ([(type: String, bytes: Data)], Int) = ([], 8)
+        while offset + 12 <= file.count {
+            let length = file[offset..<(offset + 4)].reduce(0) { $0 << 8 | Int($1) }
+            let type = String(decoding: file[(offset + 4)..<(offset + 8)], as: UTF8.self)
+            chunks.append((type, file[offset..<(offset + 12 + length)]))
+            offset += 12 + length
+        }
+        return chunks
+    }
+
+    /// A whole chunk of a PNG with the given type and data.
+    static func chunk(_ type: String, _ data: [UInt8]) -> Data {
+        let checked = Array(type.utf8) + data
+        func number(_ value: Int) -> [UInt8] { (0..<4).map { UInt8(value >> (24 - 8 * $0) & 0xFF) } }
+        return Data(number(data.count) + checked + number(Int(crc32(0, checked, uInt(checked.count)))))
+    }
+
     /// The same PNG with other scanlines. `change` gets the image data as it
     /// inflates, and what it leaves is compressed again into one chunk.
     static func png(_ file: Data, scanlines change: (inout [UInt8]) -> Void) -> Data {
@@ -409,9 +429,13 @@ final class OutputTests: XCTestCase {
         for (rows, kept) in [(29, 28), (28, 28), (27, nil), (25, nil), (24, nil)] as [(Int, Int?)] {
             XCTAssertEqual(convert(300, rows, geometry: ticket), kept.map { [300, $0] }, "\(rows)")
         }
-        // The whole media holds those 28 rows at its end.
+        // The whole media holds those 28 rows at its end. Media that is a
+        // row short holds 27 of them, which is no more of the page than a
+        // reply of 27 rows. The bed's rounded edge can add a row, and none
+        // of the page with it.
         XCTAssertEqual(convert(300, 3504, geometry: ticket), [300, 28])
-        XCTAssertNil(convert(300, 3501, geometry: ticket))
+        XCTAssertEqual(convert(300, 3505, geometry: ticket), [300, 28])
+        for rows in [3503, 3502, 3501] { XCTAssertNil(convert(300, rows, geometry: ticket), "\(rows)") }
         // The other axis was not clipped, and can lose its own eighth.
         XCTAssertEqual(convert(263, 28, geometry: ticket), [263, 28])
         XCTAssertNil(convert(262, 28, geometry: ticket))
@@ -424,6 +448,25 @@ final class OutputTests: XCTestCase {
             let reply = try ScanFixtures.sample(width: 300, height: rows)
             let frame = ScanImage(bytes: reply, settings: whole, regionInMils: unclipped, bedInMils: bed)
             XCTAssertEqual((try? frame.convert()) != nil, accepted, "\(rows)")
+        }
+        // Its media ends at row 3432, and can be a row short as well. That
+        // row is one of the four that the selection can still lose.
+        for (rows, kept) in [(3432, 32), (3431, 31), (3430, nil)] as [(Int, Int?)] {
+            let reply = try ScanFixtures.sample(width: 300, height: rows)
+            let frame = ScanImage(bytes: reply, settings: whole, regionInMils: unclipped, bedInMils: bed)
+            let page = (try? frame.convert()).flatMap { CGImageSourceCreateWithData($0 as CFData, nil) }
+                .flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+            XCTAssertEqual(page.map { [$0.width, $0.height] }, kept.map { [300, $0] }, "\(rows)")
+        }
+        // A selection too short to lose a pixel keeps all of them in its
+        // media, as it does in a reply of its own size.
+        let short = ScanRegion(x: 30, y: 30, width: 300, height: 4)
+        let few = try ScanSettings(format: .png, region: short)
+        let rows = try short.wsd(on: bed, dpi: 300)
+        for (height, accepted) in [(34, true), (33, false), (4, true), (3, false)] {
+            let reply = try ScanFixtures.sample(width: height > 4 ? 330 : 300, height: height)
+            let frame = ScanImage(bytes: reply, settings: few, regionInMils: rows, bedInMils: bed)
+            XCTAssertEqual((try? frame.convert()) != nil, accepted, "\(height)")
         }
         // Without a ticket nothing was clipped either.
         XCTAssertEqual(convert(300, 28, geometry: nil), [300, 28])
@@ -1100,6 +1143,52 @@ final class OutputTests: XCTestCase {
         XCTAssertFalse(whole(8, [1] + zeros + [255, 1], [6] + [UInt8](repeating: 0, count: 256)))
     }
 
+    func testComponentsOfAJPEGScanFollowTheOrderOfItsFrame() throws {
+        // The header of a scan names its components: their number, then the
+        // identifier and the tables of each, in the order of the frame.
+        let noise = try ScanFixtures.noise(width: 300, height: 900)
+        /// The JPEG that starts at `start` with two components of its scan
+        /// exchanged, each with its tables or by its identifier alone.
+        func exchanged(_ one: Int, _ other: Int, in file: Data, from start: Int = 0, tables: Bool) throws
+            -> Data
+        {
+            let scan = start + (try segment(0xDA, of: Data(file[start...]))).lowerBound
+            XCTAssertEqual(file[scan + 4], 3)
+            var bytes = file
+            for byte in 0..<(tables ? 2 : 1) {
+                bytes.swapAt(scan + 5 + 2 * one + byte, scan + 5 + 2 * other + byte)
+            }
+            return bytes
+        }
+        let jpeg = try ScanFixtures.encoded(noise, as: .jpeg)
+        try assertConversion(true, of: jpeg, 300, 900)
+        // The two color components have the same size and the same tables,
+        // so the codes of the scan can be followed in either order.
+        for (one, other) in [(1, 2), (0, 1), (0, 2)] {
+            for tables in [false, true] {
+                let file = try exchanged(one, other, in: jpeg, tables: tables)
+                XCTAssertNotEqual(file, jpeg)
+                XCTAssertFalse(RasterFile.isWhole(file, as: .jpeg), "\(one) and \(other)")
+                try assertConversion(false, of: file, 300, 900, "\(one) and \(other)")
+            }
+        }
+        // Image I/O reads one strip of a TIFF with such a scan in other
+        // colors than the strips around it, in a page it calls complete.
+        let packed = [kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: 7]]
+        let tiff = try ScanFixtures.encoded(noise, as: .tiff, packed)
+        try XCTSkipUnless(
+            try ScanFixtures.tiff(tiff, tag: 259).values == [7], "Image I/O wrote no JPEG strips here.")
+        let (offsets, _) = try ScanFixtures.tiff(tiff, tag: 273)
+        XCTAssertGreaterThan(offsets.count, 2)
+        try assertConversion(true, of: tiff, 300, 900)
+        for strip in [0, 1, offsets.count - 1] {
+            let file = try exchanged(1, 2, in: tiff, from: offsets[strip], tables: false)
+            XCTAssertNotEqual(file, tiff)
+            XCTAssertFalse(RasterFile.isWhole(file, as: .tiff), "strip \(strip)")
+            try assertConversion(false, of: file, 300, 900, "strip \(strip)")
+        }
+    }
+
     func testPNGWithoutAllOfItsImageDataIsRejectedForEveryOutput() throws {
         // Every chunk is whole and IEND closes the file, so Image I/O reads it
         // as complete, with black rows for the image data that is not there.
@@ -1133,6 +1222,42 @@ final class OutputTests: XCTestCase {
             }
             try assertConversion(false, of: ScanFixtures.png(png) { _ in [other] }, 300, 300, "\(height)")
         }
+    }
+
+    func testImageDataOfAPNGLiesInConsecutiveChunks() throws {
+        // The IDAT chunks of a PNG follow each other. Where another chunk
+        // lies between two of them, Image I/O reads the image data up to it
+        // and the rows after that as black, in a page it calls complete.
+        let png = try ScanFixtures.noise(width: 300, height: 300)
+        let split = ScanFixtures.png(png) { [$0.prefix($0.count / 2), $0.dropFirst($0.count / 2)] }
+        let chunks = ScanFixtures.chunks(of: split)
+        let data = chunks.indices.filter { chunks[$0].type == "IDAT" }
+        XCTAssertEqual(data.count, 2)
+        XCTAssertEqual(data[1], data[0] + 1)
+        XCTAssertEqual(chunks.last?.type, "IEND")
+        /// The file with further chunks ahead of the one at `index`.
+        func file(_ extra: [Data], before index: Int) -> Data {
+            let parts = chunks[..<index].map(\.bytes) + extra + chunks[index...].map(\.bytes)
+            return parts.reduce(split.prefix(8)) { $0 + $1 }
+        }
+        let text = ScanFixtures.chunk("tEXt", Array("Comment".utf8) + [0] + Array("Flatbed".utf8))
+        XCTAssertEqual(file([], before: data[1]), split)
+        try assertConversion(true, of: split)
+        // A chunk of text is at home ahead of the image data and after it.
+        try assertConversion(true, of: file([text], before: data[0]), 300, 300, "before")
+        try assertConversion(true, of: file([text], before: data[1] + 1), 300, 300, "after")
+        try assertConversion(true, of: file([text, text], before: data[1] + 1), 300, 300, "after")
+        // Between the two it ends the image data, whatever its type is.
+        for type in ["tEXt", "tIME", "zzZz"] {
+            let other = ScanFixtures.chunk(type, Array("Comment".utf8) + [0])
+            let between = file([other], before: data[1])
+            XCTAssertFalse(RasterFile.isWhole(between, as: .png), type)
+            try assertConversion(false, of: between, 300, 300, type)
+        }
+        // An IDAT chunk after it is one too, also where it holds nothing.
+        let empty = ScanFixtures.chunk("IDAT", [])
+        try assertConversion(true, of: file([empty], before: data[1] + 1), 300, 300, "empty")
+        try assertConversion(false, of: file([text, empty], before: data[1] + 1), 300, 300, "late")
     }
 
     func testRowsOfEveryKindOfPNGAreCounted() throws {

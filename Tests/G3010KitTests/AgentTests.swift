@@ -25,6 +25,12 @@ final class AgentTests: XCTestCase {
     private var bootedOut = false
     /// What `launchctl bootout` exits with, where it does not stop the agent.
     private var bootoutStatus: Int32 = 0
+    /// What `launchctl bootout` ends with once launchd has taken the request
+    /// all the same: an exit status, or nil inside for a signal.
+    private var bootoutResult: Int32??
+    /// How many queries fail once launchctl was asked to stop the agent,
+    /// whether it did or not.
+    private var unreadableAfterRequest = 0
     private var operations: [String] = []
 
     override func setUpWithError() throws {
@@ -71,8 +77,12 @@ final class AgentTests: XCTestCase {
                     (self.loaded, self.bootedOut) = (true, false)
                     if let status = self.bootstrapStatus { return status }
                 case "bootout":
+                    if self.unreadableAfterRequest > 0 {
+                        (self.unreadable, self.unreadableAfterRequest) = (self.unreadableAfterRequest, 0)
+                    }
                     guard self.bootoutStatus == 0 else { return self.bootoutStatus }
                     (self.loaded, self.bootedOut) = (false, true)
+                    if let status = self.bootoutResult { return status }
                 default: XCTFail("Unexpected launchctl operation")
                 }
                 return 0
@@ -415,12 +425,160 @@ final class AgentTests: XCTestCase {
                 try agent.start()
             }
         }
-        // An agent that launchctl did not stop is still loaded, and is not
-        // started a second time.
+        // An agent that launchctl did not stop is still loaded when the time
+        // to stop is up, and is not started a second time. One more query
+        // finds it where it was.
         bootoutStatus = 5
         for change in changes {
             let refused = assertRestored("Cannot stop the AirScan agent.", change)
-            XCTAssertEqual(refused, ["print", "print", "bootout", "print"])
+            XCTAssertEqual(refused.prefix(3), ["print", "print", "bootout"])
+            XCTAssertEqual(refused.count, 3 + Agent.stopQueries + 1)
+            XCTAssertFalse(refused.contains("bootstrap"))
+        }
+    }
+
+    func testAgentThatStopsBehindAFailedBootoutIsAwaitedLikeAnyOther() throws {
+        let agent = agent()
+        try agent.install(bridge)
+        let original = try files.backupBinary()
+        try Data("other version".utf8).write(to: payload)
+        let replacement = Bridge(host: try PrinterHost("new.local"), uuid: UUID())
+        let changes = [{ try agent.install(replacement) }, { _ = try agent.repair() }]
+        let unreadable = "Cannot read the AirScan agent's state. launchctl print returned 5."
+        /// The update fails in the given way, and the previous agent runs
+        /// with its files. The result is what launchctl was asked.
+        func assertRestored(_ failure: String, line: UInt = #line, _ change: () throws -> Void) -> [String] {
+            operations = []
+            XCTAssertThrowsError(try change(), line: line) {
+                XCTAssertEqual($0 as? Problem, Problem(failure), line: line)
+            }
+            XCTAssertTrue(loaded, line: line)
+            XCTAssertEqual(try? files.configuration(), bridge, line: line)
+            XCTAssertEqual(try? files.backupBinary(), original, line: line)
+            return operations
+        }
+        // launchd takes the request to stop the agent, and launchctl ends
+        // with an error or by a signal. The next query still finds the agent,
+        // which is gone by the one after it.
+        for status in [36, 5, nil] as [Int32?] {
+            bootoutResult = .some(status)
+            // The agent counts as stopped once it is gone.
+            lingering = 1
+            operations = []
+            try agent.stop()
+            XCTAssertEqual(operations, ["print", "bootout", "print", "print"], "\(status as Any)")
+            XCTAssertFalse(loaded)
+            try agent.start()
+            // An update goes on from there, and starts the new agent.
+            lingering = 1
+            operations = []
+            XCTAssertEqual(try agent.repair(), bridge)
+            XCTAssertEqual(
+                operations, ["print", "print", "bootout", "print", "print", "bootstrap"], "\(status as Any)")
+            XCTAssertTrue(loaded)
+            XCTAssertEqual(try files.backupBinary(), Data("other version".utf8))
+            try Data("first version".utf8).write(to: payload)
+            XCTAssertEqual(try agent.repair(), bridge)
+            try Data("other version".utf8).write(to: payload)
+            for change in changes {
+                // An update that fails later starts the previous agent again.
+                lingering = 1
+                bootstrapFailures = 1
+                let later = assertRestored("Cannot start the AirScan agent in this login session.", change)
+                XCTAssertEqual(later.suffix(4), ["bootstrap", "print", "print", "bootstrap"])
+                // The queries fail for as long as the update waits, so
+                // nothing tells whether launchd took the request. The wait
+                // before the previous agent is started tells. The agent is
+                // there for one more query, and is started once it is gone.
+                (unreadableAfterRequest, lingering) = (Agent.stopQueries, 1)
+                let unread = assertRestored(unreadable, change)
+                XCTAssertEqual(unread.count, 3 + Agent.stopQueries + 3)
+                XCTAssertEqual(unread.suffix(3), ["print", "print", "bootstrap"])
+                // No query tells it in either wait, and the error says so.
+                unreadableAfterRequest = .max
+                operations = []
+                XCTAssertThrowsError(try change()) {
+                    let expected =
+                        "Install failed (\(unreadable)). Could not restore the previous agent (\(unreadable))."
+                    XCTAssertEqual($0 as? Problem, Problem(expected))
+                }
+                XCTAssertFalse(operations.contains("bootstrap"))
+                XCTAssertEqual(operations.count, 3 + 2 * Agent.stopQueries)
+                self.unreadable = 0
+                XCTAssertFalse(loaded)
+                XCTAssertEqual(try files.configuration(), bridge)
+                XCTAssertEqual(try files.backupBinary(), original)
+                try agent.start()
+            }
+            // A removal leaves no file behind the agent that has stopped.
+            lingering = 1
+            try agent.uninstall()
+            XCTAssertFalse(loaded)
+            XCTAssertNil(try files.configuration())
+            try Data("first version".utf8).write(to: payload)
+            try agent.install(bridge)
+            try Data("other version".utf8).write(to: payload)
+        }
+        // launchctl ends like that and the agent stays. The queries fail for
+        // as long as the update waits, and find the agent afterwards for as
+        // long as it waits again. It was not stopped, and is not started.
+        bootoutResult = nil
+        bootoutStatus = 5
+        for change in changes {
+            unreadableAfterRequest = Agent.stopQueries
+            let kept = assertRestored(unreadable, change)
+            XCTAssertEqual(kept.count, 3 + 2 * Agent.stopQueries)
+            XCTAssertFalse(kept.contains("bootstrap"))
+        }
+        // A stop and a removal end with the error once the time is up.
+        for change in [agent.stop, agent.uninstall] {
+            operations = []
+            XCTAssertThrowsError(try change()) {
+                XCTAssertEqual($0 as? Problem, Problem("Cannot stop the AirScan agent."))
+            }
+            XCTAssertEqual(operations.count, 2 + Agent.stopQueries)
+            XCTAssertTrue(loaded)
+            XCTAssertEqual(try files.configuration(), bridge)
+        }
+    }
+
+    func testNewAgentThatStopsBehindAFailedBootoutIsStillTakenBack() throws {
+        var agent = agent()
+        try agent.install(bridge)
+        let original = try files.backupBinary()
+        try Data("other version".utf8).write(to: payload)
+        let replacement = Bridge(host: try PrinterHost("new.local"), uuid: UUID())
+        // The new agent does not get ready. launchd takes the request to
+        // stop it while launchctl ends with an error or by a signal, and the
+        // next query still finds it.
+        agent.waitUntilReady = { _, _ in
+            self.lingering = 1
+            throw Problem("timeout")
+        }
+        for status in [36, nil] as [Int32?] {
+            for running in [true, false] {
+                loaded = running
+                bootoutResult = running ? nil : .some(status)
+                agent.checkPort = { self.bootoutResult = .some(status) }
+                operations = []
+                XCTAssertThrowsError(try agent.install(replacement)) {
+                    XCTAssertEqual($0 as? Problem, Problem("timeout"))
+                }
+                // It is awaited, and the previous one is back with its files.
+                XCTAssertEqual(
+                    operations.suffix(running ? 6 : 4),
+                    ["print", "bootout", "print", "print"] + (running ? ["print", "bootstrap"] : []))
+                XCTAssertEqual(loaded, running)
+                XCTAssertEqual(try files.configuration(), bridge)
+                XCTAssertEqual(try files.backupBinary(), original)
+            }
+            // A start unloads the agent that it loaded in the same way.
+            loaded = false
+            agent.checkPort = {}
+            operations = []
+            XCTAssertThrowsError(try agent.start()) { XCTAssertEqual($0 as? Problem, Problem("timeout")) }
+            XCTAssertEqual(operations, ["print", "bootstrap", "print", "bootout", "print", "print"])
+            XCTAssertFalse(loaded)
         }
     }
 

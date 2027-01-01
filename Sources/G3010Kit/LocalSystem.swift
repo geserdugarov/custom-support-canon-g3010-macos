@@ -30,16 +30,20 @@ struct DefaultPrinter: Equatable {
         case scheduler
     }
 
-    /// The destination without an instance. None where nothing names one.
+    /// The printer that the CUPS library ends up with, without an instance.
+    /// None where it finds no such printer.
     let name: String?
+    /// The preference that names it ahead of any other.
     let source: Source
 
-    /// `library` is the default that the CUPS library gives before it reads
-    /// the lpoptions files. That is the scheduler's, unless a variable or
-    /// the printer last used names another. `options` are those files in the
-    /// order in which they are read, each with its text where it exists.
     /// `resolved` is the destination that the library ends up with for a
-    /// program that names none, and nil where it finds no such printer.
+    /// program that names none, and nil where it finds no such printer. It
+    /// is the default, whatever else is read here. The rest only tells which
+    /// preference the library took it from. `library` is the default that it
+    /// gives before it reads the lpoptions files. That is the scheduler's,
+    /// unless a variable or the printer last used names another. `options`
+    /// are those files in the order in which they are read, each with its
+    /// text where it exists.
     static func effective(
         environment: [String: String], library: String?, scheduler: String?, resolved: String?,
         options: [(file: String, text: String?)]
@@ -47,37 +51,56 @@ struct DefaultPrinter: Equatable {
         func destination(_ text: String) -> String { String(text.prefix { $0 != "/" }) }
         // CUPS compares queue names without regard to case.
         func same(_ one: String?, _ other: String?) -> Bool { one?.lowercased() == other?.lowercased() }
+        func named(by source: Source) -> DefaultPrinter { DefaultPrinter(name: resolved, source: source) }
         // Some systems set PRINTER to lp where no printer is meant.
         for variable in ["LPDEST", "PRINTER"] {
             if let value = environment[variable], variable == "LPDEST" || value != "lp" {
-                return DefaultPrinter(name: destination(value), source: .environment(variable))
+                return named(by: .environment(variable))
             }
         }
-        if let library, !same(destination(library), scheduler) {
-            return DefaultPrinter(name: destination(library), source: .lastUsed)
-        }
-        for (file, text) in options {
-            guard let name = text.flatMap(named) else { continue }
+        if let library, !same(destination(library), scheduler) { return named(by: .lastUsed) }
+        let line = options.lazy.compactMap { file, text in
+            text.flatMap(Self.named).map { (file: file, name: $0) }
+        }.first
+        let unchanged = resolved != nil && same(resolved, scheduler)
+        if let line {
             // The printer last used can be the scheduler's default as well.
             // The library gives one name for both, and reads a Default line
             // only where no printer was last used. Where it ends up with the
             // scheduler's default although the line names another printer,
             // it has not read the line.
-            if let resolved, same(resolved, scheduler), !same(resolved, name) {
-                return DefaultPrinter(name: resolved, source: .lastUsed)
-            }
-            return DefaultPrinter(name: name, source: .options(file))
+            return named(by: unchanged && !same(resolved, line.name) ? .lastUsed : .options(line.file))
         }
-        return DefaultPrinter(name: scheduler, source: .scheduler)
+        // Nothing but a Default line names another printer than the
+        // scheduler's from here on. The library has read one that is not
+        // read as such here, in one of the files that exist.
+        let files = options.filter { $0.text != nil }.map(\.file)
+        if resolved != nil, !unchanged, !files.isEmpty {
+            return named(by: .options(files.joined(separator: " or ")))
+        }
+        return named(by: .scheduler)
     }
 
     /// The destination of the first Default line of an lpoptions file that
-    /// has a value. Options and an instance after a slash can follow it.
+    /// has a value, as the CUPS library reads such a file. A line ends at a
+    /// # that no backslash precedes. Its first word is compared without
+    /// regard to case, and a line without a second one is passed over. The
+    /// destination ends at a space or a tab, where options can follow, and
+    /// at the slash before an instance. A line that names an instance alone
+    /// is still the one that counts, and names no printer.
     static func named(in options: String) -> String? {
-        for line in options.split(whereSeparator: \.isNewline) {
-            let words = line.split(maxSplits: 1) { $0 == " " || $0 == "\t" }
+        let ends: [Character] = ["\n", "\r", "\r\n"]
+        let blanks: [Character] = [" ", "\t", "\u{0B}", "\u{0C}"]
+        for var line in options.split(whereSeparator: ends.contains) {
+            if let mark = line.firstIndex(of: "#") {
+                let before = mark > line.startIndex ? line.index(before: mark) : nil
+                if let before, line[before] == "\\" { line.remove(at: before) } else { line = line[..<mark] }
+            }
+            let words = line.split(maxSplits: 1, whereSeparator: blanks.contains)
             guard words.count == 2, words[0].lowercased() == "default" else { continue }
-            let name = words[1].drop { $0 == " " || $0 == "\t" }.prefix { !" \t/".contains($0) }
+            let value = words[1].drop(while: blanks.contains)
+            guard !value.isEmpty else { continue }
+            let name = value.prefix { !" \t/".contains($0) }
             return name.isEmpty ? nil : String(name)
         }
         return nil

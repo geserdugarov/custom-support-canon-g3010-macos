@@ -288,6 +288,65 @@ final class ScannerTests: XCTestCase {
         }
     }
 
+    func testOmittedRegionIsTheWholeReportedInputMedia() throws {
+        // One inch from the left: 1000, 500, 2000 and 3000 mils in the
+        // ticket, in 3000 × 3500 mils of input media.
+        let region = ScanRegion(x: 300, y: 150, width: 600, height: 900)
+        let settings = try ScanSettings(format: .png, region: region)
+        func input(_ size: String) -> String { "<InputSize>\(size)</InputSize>" }
+        func media(_ width: String, _ height: Int) -> String {
+            input("<InputMediaSize><Width>\(width)</Width><Height>\(height)</Height></InputMediaSize>")
+        }
+        let kept = """
+            <ScanRegion>
+            <ScanRegionXOffset>1000</ScanRegionXOffset><ScanRegionYOffset>500</ScanRegionYOffset>
+            <ScanRegionWidth>2000</ScanRegionWidth><ScanRegionHeight>3000</ScanRegionHeight>
+            </ScanRegion>
+            """
+        // WS-Scan defines a region that is left out as the input media from
+        // its origin. That is the media of the ticket, within a pixel.
+        let cases = [
+            (media("3000", 3500), true), (media("3003", 3497), true), (media("2997", 3503), true),
+            (media("3004", 3500), false), (media("3000", 3496), false),
+            // Media of the selection's size lies at the origin, where it
+            // holds another part of the page. So does any other size.
+            (media("2000", 3000), false), (media("3000", 3000), false), (media("2000", 3500), false),
+            (media("8500", 11680), false), (media("0", 0), false),
+            // A size that cannot be read is none to go on with.
+            (media("wide", 3500), false),
+            (input("<InputMediaSize><Width>3000</Width></InputMediaSize>"), false),
+            (media("3000", 3500) + media("3000", 3500), false),
+            (input("<InputMediaSize/>"), false),
+            // Media whose size the scanner detects, or leaves out, names no area.
+            (input("<DocumentSizeAutoDetect>true</DocumentSizeAutoDetect>"), true), (input(""), true),
+        ]
+        for (document, accepted) in cases { assertRetrieval(accepted, of: settings, document: document) }
+        // A region that the scanner does report is the area, whatever the media.
+        assertRetrieval(true, of: settings, document: media("2000", 3000), front: kept)
+        XCTAssertEqual(try scanner.read(settings, cancel: Cancellation()).reported, .selection)
+        // The media is the frame that a reply without a region announces.
+        // Its image holds the margins, and is never the selection alone.
+        assertRetrieval(true, of: settings, document: media("3000", 3500))
+        for (width, height, page) in [(900, 1050, [600, 900]), (600, 900, nil)] as [(Int, Int, [Int]?)] {
+            device.retrieve = { Fixture.multipart(try Fixture.sample(width: width, height: height)) }
+            let image = try scanner.read(settings, cancel: Cancellation())
+            XCTAssertEqual(image.reported, .media)
+            let source = (try? image.convert()).flatMap { CGImageSourceCreateWithData($0 as CFData, nil) }
+            let cropped = source.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+            XCTAssertEqual(cropped.map { [$0.width, $0.height] }, page, "\(width) × \(height)")
+        }
+        assertRetrieval(true, of: settings, document: input(""))
+        XCTAssertNil(try scanner.read(settings, cancel: Cancellation()).reported)
+        // A selection at the bed's origin is its own input media, and the
+        // size of the image has to tell the two apart.
+        let flush = try ScanSettings(region: ScanRegion(width: 600, height: 900))
+        for (size, accepted) in [(media("2000", 3000), true), (media("3000", 3500), false)] {
+            assertRetrieval(accepted, of: flush, document: size)
+        }
+        assertRetrieval(true, of: flush, document: media("2000", 3000))
+        XCTAssertNil(try scanner.read(flush, cancel: Cancellation()).reported)
+    }
+
     func testReportedRegionOfAClippedSelectionLosesNoFurtherStrip() throws {
         // 32 rows at the end of the nominal bed. This bed of 11680 mils
         // holds 93 of their 107 mils, less the eighth that they can lose.
