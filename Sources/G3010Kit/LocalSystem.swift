@@ -15,6 +15,63 @@ struct QueueInfo: Equatable {
     }
 }
 
+/// The printer that a program of this user prints to when it names none.
+struct DefaultPrinter: Equatable {
+    /// What names that printer, in the order in which the CUPS library asks.
+    enum Source: Equatable {
+        /// The LPDEST variable, or PRINTER.
+        case environment(String)
+        /// The printer last used on this network, which macOS prefers until
+        /// a default printer is chosen in System Settings.
+        case lastUsed
+        /// The Default line of the user's lpoptions file, or of the system's.
+        case options(String)
+        /// The scheduler's own default, which `lpadmin -d` sets.
+        case scheduler
+    }
+
+    /// The destination without an instance. None where nothing names one.
+    let name: String?
+    let source: Source
+
+    /// `library` is the default that the CUPS library gives before it reads
+    /// the lpoptions files. That is the scheduler's, unless a variable or
+    /// the printer last used names another. `options` are those files in the
+    /// order in which they are read, each with its text where it exists.
+    static func effective(
+        environment: [String: String], library: String?, scheduler: String?,
+        options: [(file: String, text: String?)]
+    ) -> DefaultPrinter {
+        func destination(_ text: String) -> String { String(text.prefix { $0 != "/" }) }
+        // Some systems set PRINTER to lp where no printer is meant.
+        for variable in ["LPDEST", "PRINTER"] {
+            if let value = environment[variable], variable == "LPDEST" || value != "lp" {
+                return DefaultPrinter(name: destination(value), source: .environment(variable))
+            }
+        }
+        // CUPS compares queue names without regard to case.
+        if let library, destination(library).lowercased() != scheduler?.lowercased() {
+            return DefaultPrinter(name: destination(library), source: .lastUsed)
+        }
+        for (file, text) in options {
+            if let name = text.flatMap(named) { return DefaultPrinter(name: name, source: .options(file)) }
+        }
+        return DefaultPrinter(name: scheduler, source: .scheduler)
+    }
+
+    /// The destination of the first Default line of an lpoptions file that
+    /// has a value. Options and an instance after a slash can follow it.
+    static func named(in options: String) -> String? {
+        for line in options.split(whereSeparator: \.isNewline) {
+            let words = line.split(maxSplits: 1) { $0 == " " || $0 == "\t" }
+            guard words.count == 2, words[0].lowercased() == "default" else { continue }
+            let name = words[1].drop { $0 == " " || $0 == "\t" }.prefix { !" \t/".contains($0) }
+            return name.isEmpty ? nil : String(name)
+        }
+        return nil
+    }
+}
+
 enum CUPS {
     static let socket = "/private/var/run/cupsd"
     static let ppd = "/Library/Printers/PPDs/Contents/Resources/CanonIJG3000series.ppd.gz"
@@ -24,18 +81,60 @@ enum CUPS {
     /// Query only the local scheduler. Avoid parsing localized lpstat output,
     /// user lpoptions files, and the CUPS_SERVER environment variable.
     static func inspect(_ queue: QueueName) throws -> QueueInfo? {
+        try ask(IPP_OP_GET_PRINTER_ATTRIBUTES, about: queue) { _, response in try decode(response) }
+    }
+
+    /// Send one request to the local scheduler, about a queue or about the
+    /// scheduler itself. `read` gets the connection and the response.
+    private static func ask<T>(
+        _ operation: ipp_op_t, about queue: QueueName? = nil,
+        _ read: (OpaquePointer, OpaquePointer) throws -> T
+    ) throws -> T {
         guard let http = httpConnect2(socket, 631, nil, AF_UNSPEC, HTTP_ENCRYPTION_IF_REQUESTED, 1, 3000, nil)
         else { throw Problem("Cannot reach the local CUPS scheduler.") }
         defer { httpClose(http) }
         httpSetTimeout(http, 5, nil, nil)
-        guard let request = ippNewRequest(IPP_OP_GET_PRINTER_ATTRIBUTES) else {
-            throw Problem("Cannot create a CUPS request.")
+        guard let request = ippNewRequest(operation) else { throw Problem("Cannot create a CUPS request.") }
+        if let queue {
+            ippAddString(
+                request, IPP_TAG_OPERATION, IPP_TAG_URI, "printer-uri", nil,
+                "ipp://localhost/printers/\(queue)")
         }
-        ippAddString(
-            request, IPP_TAG_OPERATION, IPP_TAG_URI, "printer-uri", nil, "ipp://localhost/printers/\(queue)")
         guard let response = cupsDoRequest(http, request, "/") else { throw Problem("CUPS query failed.") }
         defer { ippDelete(response) }
-        return try decode(response)
+        return try read(http, response)
+    }
+
+    /// The default printer of this user's programs. `lpadmin -d` sets the
+    /// scheduler's default, and the CUPS library asks for that one last. The
+    /// library itself tells what the variables and the printer last used
+    /// name, over the same connection to the local scheduler. The user's
+    /// lpoptions files are read here for their Default line alone.
+    static func defaultPrinter() throws -> DefaultPrinter {
+        try ask(IPP_OP_CUPS_GET_DEFAULT) { http, response in
+            let status = ippGetStatusCode(response)
+            // A scheduler without a default answers that it found none.
+            guard status == IPP_STATUS_ERROR_NOT_FOUND || status.rawValue < 0x0100 else {
+                throw Problem("CUPS query failed (\(status.rawValue)).")
+            }
+            let scheduler = ippFindAttribute(response, "printer-name", IPP_TAG_NAME)
+                .flatMap { ippGetString($0, 0, nil) }.map { String(cString: $0) }
+            let library = cupsGetDefault2(http).map { String(cString: $0) }
+            // The library finds the two files by these variables as well.
+            let environment = ProcessInfo.processInfo.environment
+            let home = environment["HOME"] ?? NSHomeDirectory()
+            let root = environment["CUPS_SERVERROOT"] ?? "/private/etc/cups"
+            let files = [
+                ("~/.cups/lpoptions", "\(home)/.cups/lpoptions"),
+                ("/etc/cups/lpoptions", "\(root)/lpoptions"),
+            ]
+            let options = files.map { name, path in
+                let bytes = FileManager.default.contents(atPath: path)
+                return (file: name, text: bytes.map { String(decoding: $0, as: UTF8.self) })
+            }
+            return .effective(
+                environment: environment, library: library, scheduler: scheduler, options: options)
+        }
     }
 
     static func decode(_ response: OpaquePointer) throws -> QueueInfo? {

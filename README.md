@@ -35,7 +35,7 @@ Scanning uses the printer's WS-Scan service. It needs no Canon driver, Homebrew,
 
 Install [Canon’s G3000 CUPS driver](https://asia.canon/en/support/0101155813) directly from Canon. Canon lists the **G3000** for that driver. Its use with a G3010 is unofficial. Preview checks for the installed PPD and reports missing prerequisites without changing CUPS. The print queue uses the G3000 renderer and network LPD, with A4 plain paper, normal quality, color and one-sided output.
 
-Setup preserves the existing default unless you select **Make this the default printer**. A test page is also opt-in. macOS may request authorization to manage printers. If the queue name belongs to another setup, choose a new name. Avoid moving pending jobs between queues.
+Setup preserves the existing default unless you select **Make this the default printer**. macOS can keep another default, such as the printer last used on this network. Setup then reports which printer stays the default and which setting selects it. A test page is also opt-in. macOS may request authorization to manage printers. If the queue name belongs to another setup, choose a new name. Avoid moving pending jobs between queues.
 
 ### Image Capture
 
@@ -89,6 +89,6 @@ make package
 (cd dist && shasum -a 256 -c SHA256SUMS)
 ```
 
-The package contains the app and CLI. It has no installer scripts and never contacts the printer. The app is also available as a ZIP. A clean Git checkout adds a source ZIP from the current commit. The executables carry local ad hoc signatures. The package has no Developer ID signature or notarization. Checksums verify file integrity against a trusted manifest. Build from reviewed source if macOS blocks a downloaded build.
+The package contains the app and CLI. It has no installer scripts and never contacts the printer. The app is also available as a ZIP. A clean Git checkout adds a source ZIP from the current commit. Packaging local changes removes a source ZIP of the same version that an earlier build left in `dist`. The executables carry local ad hoc signatures. The package has no Developer ID signature or notarization. Checksums verify file integrity against a trusted manifest. Build from reviewed source if macOS blocks a downloaded build.
 
 [Architecture and limitations](docs/architecture.md) · [Tests and contribution guide](docs/verification.md) · [Reference project review](docs/reference-review.md) · [Notices](NOTICE.md)

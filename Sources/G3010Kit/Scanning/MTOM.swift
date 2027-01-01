@@ -1,11 +1,14 @@
 import Foundation
 
-/// WS-Scan carries a SOAP envelope and one image in multipart/related.
+/// WS-Scan carries a SOAP envelope in multipart/related, and the image of a
+/// page with it. A reply without a page, like a job, a fault or the settings
+/// of the scanner, can come as the envelope alone in the same packaging.
 /// Delimiters must start a line and the XOP reference must name the image.
 struct MTOM {
     let envelope: Data
-    let image: Data
-    let contentID: String
+    /// The attachment and its Content-ID, where the reply has one.
+    let image: Data?
+    let contentID: String?
 
     init(_ bytes: Data, type: String) throws {
         let parameters = type.split(separator: ";").dropFirst()
@@ -71,15 +74,19 @@ struct MTOM {
                 search = tail
             }
         }
-        guard parts.count == 2, parts[0].id != parts[1].id else { throw malformed }
-        if start == parts[1].id { parts.swapAt(0, 1) }
+        // The envelope is the part that `start` names, and the first one
+        // without it. The other part, where there is one, is the image.
+        guard let first = parts.first, parts.count == 1 || first.id != parts[1].id else { throw malformed }
+        if parts.count == 2, start == parts[1].id { parts.swapAt(0, 1) }
         guard start == nil || start == parts[0].id else { throw malformed }
         envelope = parts[0].body
-        image = parts[1].body
-        contentID = parts[1].id
+        image = parts.count == 2 ? parts[1].body : nil
+        contentID = parts.count == 2 ? parts[1].id : nil
     }
 
+    /// Only the reply that returns a page needs the attachment.
     func resolve(_ response: Element) throws -> Data {
+        guard let image, let contentID else { throw Problem("Missing WS-Scan image attachment.") }
         let include = try response.required("ScanData").required("Include")
         guard let href = include.attributes["href"], href.hasPrefix("cid:"),
             String(href.dropFirst(4)).removingPercentEncoding == contentID

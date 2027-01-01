@@ -40,6 +40,20 @@ enum ScanFixtures {
             "<\(tag) xmlns=\"http://schemas.microsoft.com/windows/2006/08/wdp/scan\">\(body)</\(tag)>")
     }
 
+    /// The reply as a multipart package of its SOAP part alone, which a
+    /// device can send where no image follows.
+    static func related(_ reply: HTTPReply, start: String = "<control>") -> HTTPReply {
+        var data = Data(
+            "--Example42\r\nContent-ID: <control>\r\nContent-Type: application/xop+xml\r\n\r\n".utf8)
+        data += reply.data
+        data += Data("\r\n--Example42--\r\n".utf8)
+        return HTTPReply(
+            status: reply.status,
+            contentType:
+                "multipart/related; type=\"application/xop+xml\"; start=\"\(start)\"; boundary=Example42",
+            data: data)
+    }
+
     static func multipart(_ image: Data, reference: String = "page%40device") -> HTTPReply {
         let include = """
             <ScanData><x:Include xmlns:x="http://www.w3.org/2004/08/xop/include" href="cid:\(reference)"/></ScanData>

@@ -50,6 +50,9 @@ if [[ -d .git || -f .git ]] && /usr/bin/git diff --quiet HEAD -- && \
     artifacts+=("$name-source.zip")
 else
     print 'Source ZIP requires a clean Git checkout. Packaging local changes only.'
+    # An archive that an earlier build made of a commit does not hold these
+    # changes. It would lie beside the new package under the same version.
+    /bin/rm -f -- "dist/$name-source.zip"
 fi
 for artifact in "${artifacts[@]}"; do
     /usr/bin/install -m 644 "$work/$artifact" "dist/$artifact"

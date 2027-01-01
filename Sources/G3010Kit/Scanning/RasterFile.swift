@@ -116,8 +116,9 @@ enum RasterFile {
     /// have to be as many as the image has. Rows that are not compressed have
     /// a known size, which each strip or tile has to hold. A strip or tile of
     /// JPEG data is a JPEG of its own and is followed like one, through every
-    /// block of its rows. No ticket asks for another compression, and nothing
-    /// here tells how many rows such data holds, so none is accepted.
+    /// block of its rows. Its samples have the eight bits that the directory
+    /// gives them. No ticket asks for another compression, and nothing here
+    /// tells how many rows such data holds, so none is accepted.
     private static func tiff(_ file: UnsafeRawBufferPointer) -> Bool {
         guard file.count >= 8, file[0] == file[1], file[0] == 0x49 || file[0] == 0x4D else { return false }
         let order = file[0] == 0x49 ? [3, 2, 1, 0] : [0, 1, 2, 3]
@@ -198,15 +199,17 @@ enum RasterFile {
         case 7:
             // The JPEG of a strip or tile has its size and all of its samples.
             // One that is complete with fewer rows still leaves rows missing.
-            // A plane for each sample is not read here.
-            guard planes.count == 1 else { return false }
+            // A plane for each sample is not read here. Image I/O decodes a
+            // strip of deeper samples as black, also where the directory
+            // gives the depth that the strip has.
+            guard planes.count == 1, depths.allSatisfy({ $0 == 8 }) else { return false }
             var shared = JPEGCodes()
             if let tables, shared.follow(tables) != .tables { return false }
             return (0..<pieces).allSatisfy { piece in
                 let data = file[offsets[piece]..<(offsets[piece] + lengths[piece])]
                 // Tables that one JPEG defines for itself are not the next one's.
                 var codes = shared
-                guard case .image(across, let tall, channels) = codes.follow(.init(rebasing: data)) else {
+                guard case .image(across, let tall, channels, 8) = codes.follow(.init(rebasing: data)) else {
                     return false
                 }
                 // Some writers make the last strip as tall as the others. Its

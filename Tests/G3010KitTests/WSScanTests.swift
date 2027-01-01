@@ -99,6 +99,53 @@ final class WSScanTests: XCTestCase {
         XCTAssertThrowsError(try MTOM(complete.data, type: "multipart/related"))
     }
 
+    func testMultipartReplyOfTheEnvelopeAloneIsReadLikeAPlainOne() throws {
+        // The settings of the scanner and a new job, neither with an image.
+        let query = try WSOperation.query.response(
+            Fixture.related(Fixture.reply(.query, Fixture.configuration)))
+        XCTAssertEqual(try ScannerProfile(query.0).resolutions, [150, 300])
+        XCTAssertNotNil(query.1)
+        let created = try WSOperation.create.response(Fixture.related(Fixture.reply(.create, Fixture.job)))
+        XCTAssertEqual(try WSJob(created.0).id, 17)
+        XCTAssertNoThrow(try WSOperation.cancel.response(Fixture.related(Fixture.reply(.cancel, ""))))
+        // A fault is still the fault that it names, and a busy scanner busy.
+        for status in [200, 500, 503] {
+            let busy = Fixture.related(Fixture.soap(Fixture.busy, status: status))
+            XCTAssertThrowsError(try WSOperation.create.response(busy), "\(status)") {
+                XCTAssertTrue($0 is ScannerBusy, "\($0)")
+            }
+        }
+        let fault = Fixture.busy.replacingOccurrences(of: "ServerErrorNotAcceptingJobs", with: "OtherFault")
+        XCTAssertThrowsError(
+            try WSOperation.create.response(Fixture.related(Fixture.soap(fault, status: 500)))
+        ) {
+            XCTAssertEqual($0 as? Problem, Problem("WS-Scan CreateScanJob failed (OtherFault)."))
+        }
+        // Only the reply that returns a page needs its image.
+        let include = """
+            <ScanData><x:Include xmlns:x="http://www.w3.org/2004/08/xop/include" href="cid:page%40device"/></ScanData>
+            """
+        let (response, parts) = try WSOperation.retrieve.response(
+            Fixture.related(Fixture.reply(.retrieve, include)))
+        XCTAssertThrowsError(try XCTUnwrap(parts).resolve(response)) {
+            XCTAssertEqual($0 as? Problem, Problem("Missing WS-Scan image attachment."))
+        }
+        // The one part is the envelope only where `start` names it, and a
+        // package holds at least that part and at most one image.
+        let plain = Fixture.reply(.create, Fixture.job)
+        let other = Fixture.related(plain, start: "<page@device>")
+        XCTAssertThrowsError(try MTOM(other.data, type: other.contentType))
+        let whole = Fixture.related(plain)
+        XCTAssertNoThrow(try MTOM(whole.data, type: "multipart/related; boundary=Example42"))
+        XCTAssertThrowsError(try MTOM(Data("--Example42--\r\n".utf8), type: whole.contentType))
+        XCTAssertThrowsError(try MTOM(whole.data.dropLast(4), type: whole.contentType))
+        let image = Fixture.multipart(Data([255, 216, 255, 217]))
+        // The closing delimiter without its last four bytes opens a third part.
+        let third = Data("\r\nContent-ID: <more>\r\n\r\nmore\r\n--Example42--\r\n".utf8)
+        XCTAssertNoThrow(try MTOM(image.data, type: image.contentType))
+        XCTAssertThrowsError(try MTOM(image.data.dropLast(4) + third, type: image.contentType))
+    }
+
     func testFaultsAndUnexpectedReplies() throws {
         for status in [200, 500] {
             XCTAssertThrowsError(try WSOperation.create.response(Fixture.soap(Fixture.busy, status: status)))

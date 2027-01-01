@@ -9,9 +9,14 @@ final class AgentTests: XCTestCase {
     private let bridge = Bridge(host: try! PrinterHost("pixma.local"), uuid: UUID())
     private var loaded = false
     private var bootstrapFailures = 0
+    /// What `launchctl bootstrap` ends with once it has loaded the agent all
+    /// the same: an exit status, or nil inside for a signal.
+    private var bootstrapStatus: Int32??
     private var ready = true
     /// What `launchctl print` exits with, where the state cannot be read.
     private var queryStatus: Int32??
+    /// How many of the next queries fail.
+    private var unreadable = 0
     /// How many queries fail once launchctl has stopped the agent.
     private var unreadableAfterBootout = 0
     private var bootedOut = false
@@ -39,6 +44,10 @@ final class AgentTests: XCTestCase {
                 case "print":
                     XCTAssertTrue(quiet)
                     if let status = self.queryStatus { return status }
+                    if self.unreadable > 0 {
+                        self.unreadable -= 1
+                        return 5
+                    }
                     if self.bootedOut, self.unreadableAfterBootout > 0 {
                         self.unreadableAfterBootout -= 1
                         return 5
@@ -51,6 +60,7 @@ final class AgentTests: XCTestCase {
                         return 5
                     }
                     (self.loaded, self.bootedOut) = (true, false)
+                    if let status = self.bootstrapStatus { return status }
                 case "bootout":
                     guard self.bootoutStatus == 0 else { return self.bootoutStatus }
                     (self.loaded, self.bootedOut) = (false, true)
@@ -400,6 +410,112 @@ final class AgentTests: XCTestCase {
         XCTAssertFalse(loaded)
         XCTAssertEqual(try files.configuration(), replacement)
         XCTAssertEqual(try files.backupBinary(), Data("other version".utf8))
+    }
+
+    func testNewAgentIsTakenBackWhenTheFirstQueryOfItsStateFails() throws {
+        var agent = agent()
+        try agent.install(bridge)
+        let original = try files.backupBinary()
+        try Data("other version".utf8).write(to: payload)
+        let replacement = Bridge(host: try PrinterHost("new.local"), uuid: UUID())
+        // The new agent does not get ready, and launchd fails the query that
+        // follows. Nothing has asked it to stop the agent by then.
+        var failures = 1
+        agent.waitUntilReady = { _, _ in
+            self.unreadable = failures
+            throw Problem("timeout")
+        }
+        for running in [true, false] {
+            loaded = running
+            operations = []
+            XCTAssertThrowsError(try agent.install(replacement)) {
+                XCTAssertEqual($0 as? Problem, Problem("timeout"))
+            }
+            // The second query finds the new agent, which is stopped like one
+            // that the first has found. The previous one is back.
+            XCTAssertEqual(
+                operations.suffix(running ? 6 : 4),
+                ["print", "print", "bootout", "print"] + (running ? ["print", "bootstrap"] : []))
+            XCTAssertEqual(loaded, running)
+            XCTAssertEqual(try files.configuration(), bridge)
+            XCTAssertEqual(try files.backupBinary(), original)
+        }
+        // A start unloads the agent that it loaded in the same way.
+        loaded = false
+        operations = []
+        XCTAssertThrowsError(try agent.start()) { XCTAssertEqual($0 as? Problem, Problem("timeout")) }
+        XCTAssertEqual(operations, ["print", "bootstrap", "print", "print", "bootout", "print"])
+        XCTAssertFalse(loaded)
+        // While the query keeps failing, nothing tells whether the new agent
+        // is loaded. It is left as it is, and the error says so.
+        failures = 2
+        operations = []
+        XCTAssertThrowsError(try agent.start()) {
+            XCTAssertTrue("\($0)".contains("Could not unload the agent again"), "\($0)")
+        }
+        XCTAssertEqual(operations, ["print", "bootstrap", "print", "print"])
+        XCTAssertTrue(loaded)
+        try agent.stop()
+        operations = []
+        XCTAssertThrowsError(try agent.install(replacement)) {
+            XCTAssertTrue("\($0)".contains("Could not restore the previous agent"), "\($0)")
+        }
+        XCTAssertFalse(operations.contains("bootout"))
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(try files.configuration(), replacement)
+        XCTAssertEqual(try files.backupBinary(), Data("other version".utf8))
+    }
+
+    func testAgentThatAFailedBootstrapLoadedIsUnloadedAgain() throws {
+        var agent = agent()
+        try agent.install(bridge)
+        let original = try files.backupBinary()
+        try agent.stop()
+        agent.waitUntilReady = { _, _ in XCTFail("launchctl reported no agent to wait for") }
+        let failure = Problem("Cannot start the AirScan agent in this login session.")
+        // launchd registers the service, and launchctl ends with an error or
+        // by a signal before it says so.
+        for status in [5, nil] as [Int32?] {
+            bootstrapStatus = .some(status)
+            operations = []
+            XCTAssertThrowsError(try agent.start(), "\(status as Any)") {
+                XCTAssertEqual($0 as? Problem, failure)
+            }
+            // No agent stays loaded under KeepAlive behind the error.
+            XCTAssertEqual(operations, ["print", "bootstrap", "print", "bootout", "print"])
+            XCTAssertFalse(loaded)
+            XCTAssertEqual(try files.configuration(), bridge)
+            // An installation takes such an agent back with its files.
+            try Data("other version".utf8).write(to: payload)
+            let replacement = Bridge(host: try PrinterHost("new.local"), uuid: UUID())
+            XCTAssertThrowsError(try agent.install(replacement)) { XCTAssertEqual($0 as? Problem, failure) }
+            XCTAssertFalse(loaded)
+            XCTAssertEqual(try files.configuration(), bridge)
+            XCTAssertEqual(try files.backupBinary(), original)
+        }
+        // An agent that cannot be stopped again is named in the error.
+        bootoutStatus = 5
+        XCTAssertThrowsError(try agent.start()) {
+            XCTAssertTrue("\($0)".contains("Could not unload the agent again"), "\($0)")
+        }
+        XCTAssertTrue(loaded)
+        bootoutStatus = 0
+        try agent.stop()
+        // A bootstrap that loaded nothing leaves nothing to stop.
+        bootstrapStatus = nil
+        bootstrapFailures = 1
+        operations = []
+        XCTAssertThrowsError(try agent.start()) { XCTAssertEqual($0 as? Problem, failure) }
+        XCTAssertEqual(operations, ["print", "bootstrap", "print"])
+        XCTAssertFalse(loaded)
+        // One that was already loaded is not started, and stays.
+        loaded = true
+        bootstrapStatus = .some(5)
+        agent.waitUntilReady = { _, _ in }
+        operations = []
+        try agent.start()
+        XCTAssertEqual(operations, ["print"])
+        XCTAssertTrue(loaded)
     }
 
     func testFailedUpdateRestoresOnlyTheFilesItReplaced() throws {

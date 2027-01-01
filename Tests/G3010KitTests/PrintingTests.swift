@@ -13,6 +13,12 @@ final class PrintingTests: XCTestCase {
         var replacement: QueueInfo?
         /// The step that the user interrupts, before or after it takes effect.
         var interrupt: (step: String, done: Bool)?
+        /// The default that `lpadmin -d` has set.
+        var defaultQueue: String?
+        /// What names a default printer to the user ahead of that one, or
+        /// what the scheduler reports instead of it.
+        var preference: DefaultPrinter?
+        var defaultChecks = 0
 
         mutating func update(jobs: Int? = nil, accepting: Bool) {
             guard let queue = installed else { return }
@@ -52,6 +58,8 @@ final class PrintingTests: XCTestCase {
                     self.scheduler.installed = QueueInfo(
                         deviceURI: command.arguments[device + 1], location: QueueInfo.marker,
                         shared: false, pendingJobs: 0, accepting: true)
+                } else if tool == "lpadmin", let chosen = command.arguments.firstIndex(of: "-d") {
+                    self.scheduler.defaultQueue = command.arguments[chosen + 1]
                 } else if tool == "cupsreject" {
                     self.scheduler.update(jobs: self.scheduler.lateJobs, accepting: false)
                     if let other = self.scheduler.replacement { self.scheduler.installed = other }
@@ -62,6 +70,11 @@ final class PrintingTests: XCTestCase {
                 } else if step == "remove" {
                     self.scheduler.installed = nil
                 }
+            },
+            defaultPrinter: {
+                self.scheduler.defaultChecks += 1
+                return self.scheduler.preference
+                    ?? DefaultPrinter(name: self.scheduler.defaultQueue, source: .scheduler)
             }, report: { _ in }, locks: locks)
     }
 
@@ -437,14 +450,145 @@ final class PrintingTests: XCTestCase {
         XCTAssertEqual(
             scheduler.calls.map(\.path), ["/usr/sbin/lpadmin", "/usr/sbin/lpadmin", "/usr/bin/lp"])
         XCTAssertEqual(scheduler.calls[1].arguments.suffix(2), ["-d", "Lab_A"])
-        // One copy, whatever number the options saved for the queue name.
-        XCTAssertEqual(scheduler.calls[2].arguments.prefix(6), ["-h", CUPS.socket, "-d", "Lab_A", "-n", "1"])
+        // One copy without banner sheets, whatever the options saved for the
+        // queue name or the queue itself would add.
+        XCTAssertEqual(
+            scheduler.calls[2].arguments.prefix(8),
+            ["-h", CUPS.socket, "-d", "Lab_A", "-n", "1", "-o", "job-sheets=none,none"])
         XCTAssertEqual(scheduler.calls[2].arguments.last, CUPS.testPage)
+        XCTAssertEqual(scheduler.defaultChecks, 1)
         scheduler = Scheduler()
         tools.inspect = { _ in nil }
         XCTAssertThrowsError(
             try tools.install(printer, queue: queue, setDefault: true, test: true, dryRun: false))
         XCTAssertEqual(scheduler.calls.count, 1)
+    }
+
+    func testDefaultIsVerifiedAsTheProgramsOfThisUserGetIt() throws {
+        var tools = mock()
+        var lines: [String] = []
+        tools.report = { lines.append($0) }
+        func setUp(test: Bool = false, setDefault: Bool = true, dryRun: Bool = false) throws {
+            scheduler.update(jobs: 0, accepting: true)
+            scheduler.calls = []
+            try tools.install(printer, queue: queue, setDefault: setDefault, test: test, dryRun: dryRun)
+        }
+        // Nothing names a printer ahead of the scheduler's default.
+        try setUp()
+        XCTAssertEqual(scheduler.defaultQueue, "Lab_A")
+        XCTAssertEqual(lines.last, "Lab_A is the default printer.")
+        // A variable, the printer last used and an lpoptions file each do.
+        // The default of CUPS is the one that was asked for, and the test
+        // page, which names its queue, is sent all the same.
+        for (source, advice) in [
+            (DefaultPrinter.Source.environment("LPDEST"), "The LPDEST environment variable names it"),
+            (.lastUsed, "Choose Lab_A as the default printer in System Settings > Printers & Scanners."),
+            (.options("~/.cups/lpoptions"), "in ~/.cups/lpoptions names it"),
+            (.options("/etc/cups/lpoptions"), "Run lpoptions -d Lab_A to change it."),
+        ] {
+            scheduler.preference = DefaultPrinter(name: "Office", source: source)
+            for test in [false, true] {
+                lines = []
+                XCTAssertThrowsError(try setUp(test: test), "\(source)") {
+                    let sent = test ? " and its test page was sent" : ""
+                    let start =
+                        "Lab_A is set up\(sent), but Office stays the default printer of this account."
+                    XCTAssertTrue("\($0)".hasPrefix(start), "\($0)")
+                    XCTAssertTrue("\($0)".contains(advice), "\($0)")
+                }
+                XCTAssertEqual(scheduler.defaultQueue, "Lab_A")
+                XCTAssertEqual(steps, ["lpadmin", "lpadmin"] + (test ? ["lp"] : []))
+                XCTAssertFalse(lines.contains("Lab_A is the default printer."))
+            }
+        }
+        // A failed test page is reported for itself.
+        scheduler.failing = ["lp"]
+        XCTAssertThrowsError(try setUp(test: true)) { XCTAssertEqual($0 as? Problem, Problem("lp failed")) }
+        scheduler.failing = []
+        // A preference that names this queue, in either case, names no other.
+        scheduler.preference = DefaultPrinter(name: "lab_a", source: .lastUsed)
+        XCTAssertNoThrow(try setUp(test: true))
+        XCTAssertEqual(lines.last, "Lab_A is the default printer.")
+        // A variable that names no printer leaves none to print to.
+        scheduler.preference = DefaultPrinter(name: "", source: .environment("PRINTER"))
+        XCTAssertThrowsError(try setUp()) {
+            XCTAssertTrue("\($0)".contains("another printer stays the default"), "\($0)")
+        }
+        // The scheduler reports another default than the one it accepted, or none.
+        for name in ["Office", nil] {
+            scheduler.preference = DefaultPrinter(name: name, source: .scheduler)
+            XCTAssertThrowsError(try setUp(), "\(name ?? "none")") {
+                XCTAssertTrue("\($0)".hasPrefix("Lab_A is set up, but CUPS does not report it"), "\($0)")
+            }
+        }
+        // A default that cannot be read is not reported as set.
+        tools.defaultPrinter = { throw Problem("offline") }
+        XCTAssertThrowsError(try setUp(test: true)) {
+            let expected =
+                "Lab_A is set up and its test page was sent, "
+                + "but the default printer could not be verified (offline)."
+            XCTAssertEqual($0 as? Problem, Problem(expected))
+        }
+        XCTAssertEqual(steps, ["lpadmin", "lpadmin", "lp"])
+        // Nothing asks for it where the default stays as it is.
+        tools.defaultPrinter = {
+            XCTFail("The default was not to change")
+            return DefaultPrinter(name: nil, source: .scheduler)
+        }
+        XCTAssertNoThrow(try setUp(test: true, setDefault: false))
+        XCTAssertNoThrow(try setUp(dryRun: true))
+        XCTAssertTrue(scheduler.calls.isEmpty)
+    }
+
+    func testDefaultPrinterFollowsTheOrderOfTheCUPSLibrary() {
+        /// The scheduler's default is Lab_A, which the library gives as well
+        /// unless a variable or the printer last used names another.
+        func chosen(
+            _ environment: [String: String] = [:], library: String? = "Lab_A", user: String? = nil,
+            system: String? = nil
+        ) -> DefaultPrinter {
+            DefaultPrinter.effective(
+                environment: environment, library: library, scheduler: "Lab_A",
+                options: [("~/.cups/lpoptions", user), ("/etc/cups/lpoptions", system)])
+        }
+        let scheduler = DefaultPrinter(name: "Lab_A", source: .scheduler)
+        XCTAssertEqual(chosen(), scheduler)
+        // LPDEST counts before PRINTER, and both before anything else. An
+        // instance follows the name after a slash.
+        XCTAssertEqual(
+            chosen(
+                ["LPDEST": "Office/draft", "PRINTER": "Other"], library: "Office/draft", user: "Default Home"),
+            DefaultPrinter(name: "Office", source: .environment("LPDEST")))
+        XCTAssertEqual(
+            chosen(["PRINTER": "Other"], library: "Other", user: "Default Home"),
+            DefaultPrinter(name: "Other", source: .environment("PRINTER")))
+        XCTAssertEqual(chosen(["PRINTER": "lp"], user: "Default Home").source, .options("~/.cups/lpoptions"))
+        XCTAssertEqual(chosen(["PRINTER": "lp"]), scheduler)
+        XCTAssertEqual(
+            chosen(["LPDEST": "lp"], library: "lp"),
+            DefaultPrinter(name: "lp", source: .environment("LPDEST")))
+        // The printer last used counts before the lpoptions files. The
+        // library gives it in the place of the scheduler's default.
+        XCTAssertEqual(
+            chosen(library: "Office", user: "Default Home"), DefaultPrinter(name: "Office", source: .lastUsed)
+        )
+        XCTAssertEqual(chosen(library: "lab_a"), scheduler)
+        // The user's file counts before the system's, and in each the first
+        // Default line with a value. Options can follow the destination.
+        let user =
+            "# Default No\nDest Home sides=two-sided\nDefault\n  default\t Home/fast copies=2\nDefault Late\n"
+        XCTAssertEqual(
+            chosen(user: user, system: "Default Work"),
+            DefaultPrinter(name: "Home", source: .options("~/.cups/lpoptions")))
+        XCTAssertEqual(
+            chosen(user: "Dest Home copies=2\nDefault\n", system: "Dest Work\nDefault Work\n"),
+            DefaultPrinter(name: "Work", source: .options("/etc/cups/lpoptions")))
+        XCTAssertEqual(chosen(user: "", system: "Dest Work\nDefaults Work\n"), scheduler)
+        XCTAssertNil(DefaultPrinter.named(in: "Default /fast\nDefault Late"))
+        // Without any default there is no printer to name.
+        XCTAssertEqual(
+            DefaultPrinter.effective(environment: [:], library: nil, scheduler: nil, options: []),
+            DefaultPrinter(name: nil, source: .scheduler))
     }
 
     func testPreflightAndDryRunHaveNoSideEffects() throws {

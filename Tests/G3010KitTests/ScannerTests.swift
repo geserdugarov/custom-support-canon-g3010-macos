@@ -13,6 +13,8 @@ final class ScannerTests: XCTestCase {
         var job = Fixture.job
         var onCreate: () -> Void = {}
         var retrieve: () throws -> HTTPReply = { Fixture.multipart(Data([27, 0, 255])) }
+        /// How the device packages a reply that has no image.
+        var control: (HTTPReply) -> HTTPReply = { $0 }
 
         func post(_ data: Data, to url: URL, byteLimit: Int, timeout: TimeInterval, cancel: Cancellation)
             throws -> HTTPReply
@@ -23,14 +25,14 @@ final class ScannerTests: XCTestCase {
             calls.append(op.name)
             switch op.name {
             case "GetScannerElementsRequest":
-                return Fixture.reply(.query, configuration)
+                return control(Fixture.reply(.query, configuration))
             case "CreateScanJobRequest":
                 if creationErrors > 0 {
                     creationErrors -= 1
-                    return Fixture.soap(Fixture.busy, status: 500)
+                    return control(Fixture.soap(Fixture.busy, status: 500))
                 }
                 onCreate()
-                return Fixture.reply(.create, job)
+                return control(Fixture.reply(.create, job))
             case "RetrieveImageRequest":
                 XCTAssertEqual(timeout, 300)
                 XCTAssertEqual(op["JobToken"]?.text, "token&tag<2")
@@ -38,7 +40,7 @@ final class ScannerTests: XCTestCase {
             case "CancelJobRequest":
                 XCTAssertEqual(op["JobId"]?.text, "17")
                 XCTAssertEqual(timeout, 4)
-                return Fixture.reply(.cancel, "")
+                return control(Fixture.reply(.cancel, ""))
             default: throw Problem("Unexpected WS-Scan request.")
             }
         }
@@ -62,6 +64,35 @@ final class ScannerTests: XCTestCase {
                 "GetScannerElementsRequest", "CreateScanJobRequest",
                 "GetScannerElementsRequest", "CreateScanJobRequest", "RetrieveImageRequest",
             ])
+    }
+
+    func testDeviceThatPackagesEveryReplyAsMultipartIsReadTheSame() throws {
+        // The replies without an image come as a package of the envelope
+        // alone. A busy scanner is tried again, and the job is created.
+        device.control = { Fixture.related($0) }
+        device.creationErrors = 1
+        XCTAssertEqual(try scanner.probe().resolutions, [150, 300])
+        device.calls = []
+        let output = try scanner.read(ScanSettings(), cancel: Cancellation())
+        XCTAssertEqual(output.bytes, Data([27, 0, 255]))
+        XCTAssertEqual(
+            device.calls,
+            [
+                "GetScannerElementsRequest", "CreateScanJobRequest",
+                "GetScannerElementsRequest", "CreateScanJobRequest", "RetrieveImageRequest",
+            ])
+        // A page that comes without its image is no page, and its job is
+        // cancelled on the scanner.
+        device.calls = []
+        device.retrieve = { Fixture.related(Fixture.reply(.retrieve, "<ScanData/>")) }
+        XCTAssertThrowsError(try scanner.read(ScanSettings(), cancel: Cancellation())) {
+            XCTAssertEqual($0 as? Problem, Problem("Missing WS-Scan image attachment."))
+        }
+        XCTAssertEqual(device.calls.suffix(2), ["RetrieveImageRequest", "CancelJobRequest"])
+        device.creationErrors = 8
+        XCTAssertThrowsError(try scanner.read(ScanSettings(), cancel: Cancellation())) {
+            XCTAssertTrue($0 is ScannerBusy)
+        }
     }
 
     func testStopAfterThreeBusyResponses() {

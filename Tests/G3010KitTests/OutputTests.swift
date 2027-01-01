@@ -71,6 +71,30 @@ extension ScanFixtures {
         return output as Data
     }
 
+    /// A gray JPEG of one block of 8 × 8 samples, all at three quarters of
+    /// their range, in a baseline or an extended sequential frame. The one
+    /// coefficient of the block is that level above the middle, eight times
+    /// over for the block and divided by the 16 of the quantization table:
+    /// 32 for samples of eight bits and 512 for twelve.
+    static func flatJPEG(depth: Int, extended: Bool) -> Data {
+        func segment(_ marker: UInt8, _ body: [UInt8]) -> [UInt8] {
+            [0xFF, marker, UInt8((body.count + 2) >> 8), UInt8((body.count + 2) & 0xFF)] + body
+        }
+        let deep = depth == 12
+        var file: [UInt8] = [0xFF, 0xD8]
+        file += segment(0xDB, [0] + [UInt8](repeating: 16, count: 64))
+        file += segment(extended ? 0xC1 : 0xC0, [UInt8(depth), 0, 8, 0, 8, 1, 1, 0x11, 0])
+        // Each table has one code of one bit: for a first coefficient of six
+        // or ten bits, and for the end of the block.
+        file += segment(0xC4, [0x00, 1] + [UInt8](repeating: 0, count: 15) + [deep ? 10 : 6])
+        file += segment(0xC4, [0x10, 1] + [UInt8](repeating: 0, count: 15) + [0])
+        file += segment(0xDA, [1, 1, 0x00, 0, 63, 0])
+        // The code, a one and zeros for the coefficient, and the end of the
+        // block. Ones fill the last byte of the longer value.
+        file += deep ? [0x40, 0x0F] : [0x40]
+        return Data(file + [0xFF, 0xD9])
+    }
+
     /// The same PNG with other image data. `change` gets the compressed rows
     /// of all IDAT chunks, and each part it returns becomes a whole chunk.
     static func png(_ file: Data, rows change: (Data) -> [Data]) -> Data {
@@ -685,6 +709,45 @@ final class OutputTests: XCTestCase {
         return Data(bytes)
     }
 
+    /// Where the values of each quantization table of a JPEG lie, which
+    /// have one byte each or two.
+    private func quantization(of jpeg: Data) -> [Range<Int>] {
+        let bytes = [UInt8](jpeg)
+        var (tables, at): ([Range<Int>], Int) = ([], 2)
+        while at + 4 <= bytes.count, bytes[at] == 0xFF, bytes[at + 1] != 0xDA {
+            let end = at + 2 + (Int(bytes[at + 2]) << 8 | Int(bytes[at + 3]))
+            var table = at + 4
+            while bytes[at + 1] == 0xDB, table < end {
+                let size = 64 * (1 + Int(bytes[table] >> 4))
+                tables.append((table + 1)..<(table + 1 + size))
+                table += 1 + size
+            }
+            at = end
+        }
+        return tables
+    }
+
+    /// The JPEG with two bytes for each value of its quantization tables,
+    /// the first of them zero.
+    private func widened(_ jpeg: Data) -> Data {
+        let bytes = [UInt8](jpeg)
+        var (output, at) = (Array(bytes[..<2]), 2)
+        while at + 4 <= bytes.count, bytes[at] == 0xFF, bytes[at + 1] != 0xDA {
+            let end = at + 2 + (Int(bytes[at + 2]) << 8 | Int(bytes[at + 3]))
+            if bytes[at + 1] == 0xDB {
+                var body: [UInt8] = []
+                for table in stride(from: at + 4, to: end, by: 65) {
+                    body += [0x10 | bytes[table]] + bytes[(table + 1)..<(table + 65)].flatMap { [0, $0] }
+                }
+                output += [0xFF, 0xDB, UInt8((body.count + 2) >> 8), UInt8((body.count + 2) & 0xFF)] + body
+            } else {
+                output += bytes[at..<end]
+            }
+            at = end
+        }
+        return Data(output + bytes[at...])
+    }
+
     func testJPEGThatEndsBeforeItsLastBlockIsRejectedForEveryOutput() throws {
         // Image I/O reads image data that stops early as complete, with gray
         // rows, when the end-of-image marker follows it.
@@ -772,6 +835,97 @@ final class OutputTests: XCTestCase {
             var late = try removing(0xDB, from: jpeg)
             late.insert(contentsOf: jpeg[tables], at: late.count - 2)
             XCTAssertFalse(RasterFile.isWhole(late, as: .jpeg), "\(color) late tables")
+        }
+    }
+
+    func testQuantizationTablesOfAJPEGHoldNoZero() throws {
+        // A decoder multiplies every coefficient by the value that its table
+        // has for it. Where all of them are zero, Image I/O decodes one gray
+        // page and calls it complete.
+        let jpeg = try ScanFixtures.encoded(ScanFixtures.noise(width: 300, height: 300), as: .jpeg)
+        let tables = quantization(of: jpeg)
+        XCTAssertFalse(tables.isEmpty)
+        XCTAssertTrue(tables.allSatisfy { $0.count == 64 })
+        var blank = jpeg
+        for table in tables { blank.replaceSubrange(table, with: [UInt8](repeating: 0, count: 64)) }
+        XCTAssertFalse(RasterFile.isWhole(blank, as: .jpeg))
+        try assertConversion(false, of: blank)
+        // One zero is enough, in the first place of a table or in the last.
+        for table in tables {
+            for index in [table.lowerBound, table.lowerBound + 31, table.upperBound - 1] {
+                var other = jpeg
+                other[index] = 0
+                XCTAssertFalse(RasterFile.isWhole(other, as: .jpeg), "\(index)")
+                try assertConversion(false, of: other, 300, 300, "\(index)")
+            }
+        }
+        // A value of two bytes is zero only where both are.
+        let wide = widened(jpeg)
+        let pairs = quantization(of: wide)
+        XCTAssertEqual(pairs.count, tables.count)
+        XCTAssertTrue(pairs.allSatisfy { $0.count == 128 })
+        XCTAssertTrue(RasterFile.isWhole(wide, as: .jpeg))
+        for table in pairs {
+            for index in [table.lowerBound, table.upperBound - 2] {
+                for (value, whole) in [([0, 0], false), ([1, 0], true), ([0, 1], true)] as [([UInt8], Bool)] {
+                    var other = wide
+                    other.replaceSubrange(index..<(index + 2), with: value)
+                    XCTAssertEqual(RasterFile.isWhole(other, as: .jpeg), whole, "\(index) \(value)")
+                }
+            }
+        }
+        XCTAssertFalse(RasterFile.isWhole(wide.dropLast(3) + [0xFF, 0xD9], as: .jpeg))
+    }
+
+    func testSamplesOfAJPEGHaveADepthThatItsFrameAllows() throws {
+        // The frame gives the bits of a sample, which the image data does
+        // not repeat. Image I/O takes a baseline frame that claims twelve for
+        // samples of eight as it is and decodes a gray page, and a frame that
+        // claims nine as a black one.
+        let jpeg = try ScanFixtures.encoded(ScanFixtures.noise(width: 300, height: 300), as: .jpeg)
+        let frame = try segment(0xC0, of: jpeg)
+        XCTAssertEqual(jpeg[frame.lowerBound + 4], 8)
+        try assertConversion(true, of: jpeg)
+        for depth in [12, 9, 16, 7, 1, 0] as [UInt8] {
+            var other = jpeg
+            other[frame.lowerBound + 4] = depth
+            XCTAssertFalse(RasterFile.isWhole(other, as: .jpeg), "\(depth)")
+            try assertConversion(false, of: other, 300, 300, "\(depth)")
+        }
+        // An extended frame is read like a baseline one, and has no depth
+        // besides eight and twelve bits either.
+        var extended = jpeg
+        extended[frame.lowerBound + 1] = 0xC1
+        try assertConversion(true, of: extended)
+        for depth in [9, 16, 7, 1, 0] as [UInt8] {
+            extended[frame.lowerBound + 4] = depth
+            XCTAssertFalse(RasterFile.isWhole(extended, as: .jpeg), "\(depth)")
+            try assertConversion(false, of: extended, 300, 300, "extended \(depth)")
+        }
+        // Samples of twelve bits in an extended frame are a page, which is
+        // drawn with the eight bits that every output has.
+        let gray = try ScanFixtures.settings(8, 8, color: .gray, format: .png)
+        for (depth, extended, level) in [(8, false, 192), (8, true, 192), (12, true, 191)] {
+            let note = "\(depth) \(extended)"
+            let flat = ScanFixtures.flatJPEG(depth: depth, extended: extended)
+            XCTAssertTrue(RasterFile.isWhole(flat, as: .jpeg), note)
+            let page = try ScanImage.convert(flat, settings: gray)
+            XCTAssertEqual([page[24], page[25]], [8, 0], note)
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(page as CFData, nil))
+            let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            let canvas = try XCTUnwrap(
+                CGContext(
+                    data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 8,
+                    space: try XCTUnwrap(image.colorSpace), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+            canvas.draw(image, in: CGRect(x: 0, y: 0, width: 8, height: 8))
+            let pixels = try XCTUnwrap(canvas.data).assumingMemoryBound(to: UInt8.self)
+            for index in [0, 63] { XCTAssertEqual(Int(pixels[index]), level, accuracy: 1, note) }
+        }
+        // A baseline frame has none of twelve bits, and no frame any other.
+        for (depth, extended) in [(12, false), (9, true), (16, true), (0, false)] {
+            let flat = ScanFixtures.flatJPEG(depth: depth, extended: extended)
+            XCTAssertFalse(RasterFile.isWhole(flat, as: .jpeg), "\(depth) \(extended)")
+            XCTAssertThrowsError(try ScanImage.convert(flat, settings: gray), "\(depth) \(extended)")
         }
     }
 
@@ -975,6 +1129,33 @@ final class OutputTests: XCTestCase {
             let bytes = Dictionary(uniqueKeysWithValues: fewer.enumerated().map { ($0, Int($1)) })
             let file = try ScanFixtures.tiff(tiff, tag: 347, count: fewer.count, set: bytes).file
             try assertConversion(false, of: file, 300, 900, "tables without \(marker)")
+        }
+        // Tables with a zero among their values are no tables for the strips.
+        // Image I/O decodes one gray page where all of them are zero.
+        let places = quantization(of: Data(tables.map { UInt8($0) }))
+        XCTAssertFalse(places.isEmpty)
+        let zeros = Dictionary(uniqueKeysWithValues: places.flatMap { $0 }.map { ($0, 0) })
+        try assertConversion(
+            false, of: ScanFixtures.tiff(tiff, tag: 347, set: zeros).file, 300, 900, "zero tables")
+        for place in [places[0].lowerBound, places[places.count - 1].upperBound - 1] {
+            let file = try ScanFixtures.tiff(tiff, tag: 347, set: [place: 0]).file
+            try assertConversion(false, of: file, 300, 900, "zero at \(place)")
+        }
+        // The frame of one strip claims twelve bits for a sample, and the
+        // directory eight. Image I/O decodes the rows of that strip as black.
+        // It does the same where the directory claims twelve as well.
+        let frame = try segment(0xC0, of: Data(tiff[offsets[2]..<(offsets[2] + lengths[2])]))
+        let depth = offsets[2] + frame.lowerBound + 4
+        XCTAssertEqual(tiff[depth], 8)
+        for claimed in [12, 9, 16] as [UInt8] {
+            var deep = tiff
+            deep[depth] = claimed
+            try assertConversion(false, of: deep, 300, 900, "strip of \(claimed) bits")
+        }
+        XCTAssertEqual(try ScanFixtures.tiff(tiff, tag: 258).values, [8, 8, 8])
+        for claimed in [12, 16] {
+            let file = try ScanFixtures.tiff(tiff, tag: 258, set: [0: claimed, 1: claimed, 2: claimed]).file
+            try assertConversion(false, of: file, 300, 900, "directory of \(claimed) bits")
         }
         // The rows have another width or length than the strips were made for.
         try assertConversion(false, of: ScanFixtures.tiff(tiff, tag: 256, set: [0: 299]).file, 299, 900)

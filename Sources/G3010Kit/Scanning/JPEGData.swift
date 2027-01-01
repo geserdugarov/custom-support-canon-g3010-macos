@@ -6,8 +6,11 @@ import Foundation
 /// through every block of the frame. No pixel is decoded, and the bits of a
 /// coefficient are skipped. A decoder also needs the quantization table of
 /// each component when its scan starts. Image I/O reads the strips of a TIFF
-/// that lacks one as black. This reads the sequential frames that a scanner
-/// writes as the page passes. Any other kind of frame is not accepted.
+/// that lacks one as black, and a page whose tables hold zeros as one gray.
+/// The frame states how many bits a sample has, which nothing in the codes
+/// repeats. With a number that its kind of frame does not allow, Image I/O
+/// decodes a black or a gray page. This reads the sequential frames that a
+/// scanner writes as the page passes. Any other kind of frame is not accepted.
 extension RasterFile {
     static func jpeg(_ file: UnsafeRawBufferPointer) -> Bool {
         var codes = JPEGCodes()
@@ -17,9 +20,10 @@ extension RasterFile {
 }
 
 /// What a JPEG holds from its first marker to its last: an image of one
-/// frame, or only tables for the images that come after it.
+/// frame, with so many bits in each sample, or only tables for the images
+/// that come after it.
 enum JPEGContent: Equatable {
-    case image(width: Int, height: Int, components: Int)
+    case image(width: Int, height: Int, components: Int, depth: Int)
     case tables
 }
 
@@ -49,9 +53,9 @@ struct JPEGCodes {
                 guard let frame else { return .tables }
                 return frame.isComplete ? frame.content : nil
             case 0xC0, 0xC1:
-                guard frame == nil, let segment = data.segment(), let parsed = JPEGFrame(segment) else {
-                    return nil
-                }
+                guard frame == nil, let segment = data.segment(),
+                    let parsed = JPEGFrame(segment, extended: marker == 0xC1)
+                else { return nil }
                 frame = parsed
             case 0xC4:
                 guard let segment = data.segment(), define(segment) else { return nil }
@@ -109,11 +113,15 @@ struct JPEGCodes {
 
     /// Each table of a segment starts with its precision and number. Its 64
     /// values follow, of one byte each or of two at the higher precision.
+    /// A decoder multiplies each coefficient by its value, so none is zero.
     private mutating func quantize(_ segment: UnsafeBufferPointer<UInt8>) -> Bool {
         var at = 0
         while at < segment.count {
             let (wide, number) = (Int(segment[at] >> 4), segment[at] & 15)
             guard wide <= 1, number <= 3, segment.count - at >= 65 + 64 * wide else { return false }
+            for value in stride(from: at + 1, to: at + 65 + 64 * wide, by: 1 + wide) {
+                guard segment[value] != 0 || (wide == 1 && segment[value + 1] != 0) else { return false }
+            }
             quantized.insert(number)
             at += 65 + 64 * wide
         }
@@ -141,15 +149,19 @@ private struct JPEGFrame {
         let table: UInt8
         var scanned = false
     }
+    private let depth: Int
     private let width: Int
     private let height: Int
     private var components: [Component]
 
     /// The sample precision, the height and width in pixels and the number
     /// of components, then the identifier, the two sampling factors and the
-    /// quantization table of each one.
-    init?(_ segment: UnsafeBufferPointer<UInt8>) {
+    /// quantization table of each one. A sample of a baseline frame has
+    /// eight bits, and one of an `extended` frame eight or twelve.
+    init?(_ segment: UnsafeBufferPointer<UInt8>, extended: Bool) {
         guard segment.count >= 6, segment.count == 6 + 3 * Int(segment[5]) else { return nil }
+        depth = Int(segment[0])
+        guard depth == 8 || (extended && depth == 12) else { return nil }
         height = Int(segment[1]) << 8 | Int(segment[2])
         width = Int(segment[3]) << 8 | Int(segment[4])
         components = (0..<Int(segment[5])).map {
@@ -167,7 +179,9 @@ private struct JPEGFrame {
     /// A sequential frame holds each component in one scan.
     var isComplete: Bool { components.allSatisfy(\.scanned) }
 
-    var content: JPEGContent { .image(width: width, height: height, components: components.count) }
+    var content: JPEGContent {
+        .image(width: width, height: height, components: components.count, depth: depth)
+    }
 
     /// The number of components, then the identifier and the two tables of
     /// each one, and three bytes that a sequential scan leaves at 0, 63 and 0.

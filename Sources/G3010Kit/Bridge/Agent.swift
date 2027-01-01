@@ -73,6 +73,12 @@ struct Agent {
 
     private func unload() throws {
         guard try loaded() else { return }
+        try bootout()
+    }
+
+    /// Stop the agent that a query has found, and wait until launchd holds
+    /// none.
+    private func bootout() throws {
         guard try launch(["bootout", target], false) == 0 else {
             throw Problem("Cannot stop the AirScan agent.")
         }
@@ -83,11 +89,18 @@ struct Agent {
         throw Problem("The AirScan agent is still stopping.")
     }
 
-    /// launchd can stop the agent and then fail the query that confirms it.
-    /// One more query tells whether the agent is gone. It counts as loaded
-    /// while no query says so.
+    /// Take back an agent that this command has loaded. launchd can fail one
+    /// query of the agent's state and answer the next. A first query that
+    /// fails has stopped nothing, so it is asked once more, and the agent
+    /// that the second one finds is stopped like any other. launchd can also
+    /// stop the agent and then fail the query that confirms it. One more
+    /// query tells whether the agent is gone. It counts as loaded while no
+    /// query says otherwise.
     private func unloadOrConfirmGone() throws {
-        do { try unload() } catch let failure {
+        let present: Bool
+        do { present = try loaded() } catch { present = try loaded() }
+        guard present else { return }
+        do { try bootout() } catch let failure {
             guard try !loaded() else { throw failure }
         }
     }
@@ -179,15 +192,18 @@ struct Agent {
         if !running {
             if cancel.cancelled { throw Problem("Interrupted. The AirScan agent was not started.") }
             try checkPort()
-            try bootstrap()
         }
         do {
+            // launchd can load the agent while launchctl ends with an error
+            // or by a signal. A bootstrap that fails is therefore taken back
+            // like an agent that did not get ready.
+            if !running { try bootstrap() }
             try waitUntilReady(bridge.uuid, cancel)
         } catch let original {
             // KeepAlive would keep relaunching an agent that never got ready.
             // One that was already loaded is not this call's to stop.
             guard !running else { throw original }
-            do { try unload() } catch {
+            do { try unloadOrConfirmGone() } catch {
                 throw Problem("\(original) Could not unload the agent again (\(error)).")
             }
             throw original
