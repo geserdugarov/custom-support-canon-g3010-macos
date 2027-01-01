@@ -28,6 +28,8 @@ extension ScanFixtures {
             """))
 }
 
+private final class Clock: @unchecked Sendable { var value: TimeInterval = 0 }
+
 final class ServiceTests: XCTestCase {
     private let status = BridgeRequest(method: "GET", path: "/eSCL/ScannerStatus")
 
@@ -73,7 +75,7 @@ final class ServiceTests: XCTestCase {
         XCTAssertEqual(exact, ScanRegion(x: 1, y: 3, width: 5101, height: 7013, unitsPerInch: 600))
         XCTAssertEqual(
             try exact.wsd(on: Platen(width: 8500, height: 11680)),
-            ScanRegion(x: 2, y: 5, width: 8498, height: 11675))
+            ScanRegion(x: 2, y: 5, width: 8498, height: 11675, unitsPerInch: 1000))
         XCTAssertThrowsError(try ESCL.settings(region(width: 5102)))
     }
 
@@ -160,8 +162,25 @@ final class ServiceTests: XCTestCase {
         XCTAssertEqual(service.handle(queued).status, 200)
     }
 
+    func testJobOutlivesTheRetryIntervalOfItsLastRequest() throws {
+        let time = Clock()
+        let service = ScanService(uuid: UUID(), now: { time.value }, scan: { _, _ in throw ScannerBusy() })
+        let path = try XCTUnwrap(service.handle(ScanFixtures.post).location)
+        let next = BridgeRequest(method: "GET", path: path + "/NextDocument")
+        // The reply at 299 seconds asks the client to come back in two.
+        for moment in [299, 301, 600] as [TimeInterval] {
+            time.value = moment
+            XCTAssertEqual(service.handle(next).status, 503, "\(moment)")
+        }
+        // Status polls do not count as use of a job.
+        time.value = 750
+        let jobs = try Element.parse(service.handle(status).data).required("Jobs")
+        XCTAssertEqual(jobs["JobInfo"]?["Age"]?.text, "750")
+        time.value = 901
+        XCTAssertEqual(service.handle(next).status, 404)
+    }
+
     func testBoundPendingJobsExpireAndStop() throws {
-        final class Clock: @unchecked Sendable { var value: TimeInterval = 0 }
         let time = Clock()
         let service = ScanService(
             uuid: UUID(), now: { time.value }, scan: { _, _ in throw Problem("unavailable") })

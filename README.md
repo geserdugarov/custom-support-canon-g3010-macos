@@ -39,7 +39,7 @@ Setup preserves the existing default unless you select **Make this the default p
 
 ### Image Capture
 
-After **Install & Start**, open Image Capture and select **Canon G3010 series** under **Shared**. A preview or a scan can move the carriage. The optional login service runs independently of the G3010 window. **Stop** lasts until the next login or manual start. **Remove…** also removes the login item.
+After **Install & Start**, open Image Capture and select **Canon G3010 series** under **Shared**. A preview or a scan can move the carriage. The optional login service runs independently of the G3010 window. **Stop** lasts until the next login or manual start. **Remove…** also removes the login item. Cancelling in Image Capture discards the page, but the printer can finish it first. A scan started in the G3010 window sends the printer a cancel request at once.
 
 Discovery and the AirScan listener stay on this Mac. Other local processes and accounts can access the scanner while it runs. Traffic between the Mac and the printer uses unencrypted LAN protocols. Use direct scans when you do not want a background service. See [security and privacy](SECURITY.md).
 
@@ -78,7 +78,7 @@ dist/g3010 uninstall --yes
 dist/g3010 bridge uninstall
 ```
 
-Pass the same `--queue NAME` used during setup if you changed it. Queue removal requires the project's marker, a recognized transport and an empty queue. It leaves Canon's driver in place. If you changed your default printer, select the desired default in System Settings.
+Pass the same `--queue NAME` used during setup if you changed it. Queue removal requires the project's marker, a recognized transport and an empty queue. It stops the queue accepting new jobs before it checks that and deletes the queue. It leaves Canon's driver in place. If you changed your default printer, select the desired default in System Settings.
 
 A standalone app can be moved to the Trash. The package places `G3010.app` in `/Applications` and the CLI at `/usr/local/bin/g3010`. Remove those two items if you installed that package and no longer need them.
 

@@ -15,6 +15,11 @@ struct Printing {
         SystemCommand("/usr/sbin/lpadmin", Self.local + args)
     }
 
+    private func gate(_ queue: QueueName, open: Bool) -> SystemCommand {
+        let tool = open ? "/usr/sbin/cupsaccept" : "/usr/sbin/cupsreject"
+        return SystemCommand(tool, Self.local + [queue.description])
+    }
+
     private func check(_ queue: QueueName) throws -> QueueInfo? {
         guard let current = try inspect(queue) else { return nil }
         guard current.managed else {
@@ -70,7 +75,7 @@ struct Printing {
     }
 
     func uninstall(queue: QueueName, confirmed: Bool, dryRun: Bool) throws {
-        guard try check(queue) != nil else {
+        guard let current = try check(queue) else {
             report("\(queue) is already absent.")
             return
         }
@@ -79,8 +84,31 @@ struct Printing {
             return
         }
         guard confirmed else { throw Problem("Pass --yes to remove \(queue).") }
-        try execute(admin(["-x", queue.description]))
-        guard try inspect(queue) == nil else { throw Problem("CUPS still reports \(queue).") }
+        guard let accepting = current.accepting else {
+            throw Problem("Cannot read whether \(queue) accepts jobs. Try again.")
+        }
+        // Removal also deletes the queue's jobs. Close the queue first, so a
+        // job sent after the check above is refused or counted below.
+        if accepting { try execute(gate(queue, open: false)) }
+        do {
+            guard let closed = try check(queue) else {
+                report("\(queue) is already absent.")
+                return
+            }
+            guard closed.accepting == false else {
+                throw Problem("Cannot stop new jobs for \(queue). Nothing was removed.")
+            }
+            try execute(admin(["-x", queue.description]))
+            guard try inspect(queue) == nil else { throw Problem("CUPS still reports \(queue).") }
+        } catch let original {
+            // Only reopen a queue that this removal closed.
+            guard accepting else { throw original }
+            do { try execute(gate(queue, open: true)) } catch {
+                throw Problem(
+                    "\(original) If \(queue) remains, it rejects new jobs until you run cupsaccept \(queue).")
+            }
+            throw original
+        }
         report("Removed \(queue).")
     }
 }

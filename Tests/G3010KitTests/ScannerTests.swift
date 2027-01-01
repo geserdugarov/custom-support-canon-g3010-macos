@@ -128,18 +128,80 @@ final class ScannerTests: XCTestCase {
 
     func testUnusableJobTokenCancelsTheAllocatedJob() {
         let oversized = String(repeating: "a", count: 4097)
-        for token in ["", "<JobToken></JobToken>", "<JobToken>\(oversized)</JobToken>"] {
+        for token in [
+            "", "<JobToken></JobToken>", "<JobToken>\(oversized)</JobToken>",
+            "<JobToken>token<x/></JobToken>", "<o:JobToken xmlns:o=\"urn:other\">token</o:JobToken>",
+        ] {
             device.calls = []
             device.job = "<JobId>17</JobId>" + token
             XCTAssertThrowsError(try scanner.read(ScanSettings(), cancel: Cancellation()))
             XCTAssertEqual(
                 device.calls, ["GetScannerElementsRequest", "CreateScanJobRequest", "CancelJobRequest"])
         }
+    }
+
+    func testOnlyAPlainWSScanJobNumberInRangeIsEverCancelled() {
         // Without a job number there is nothing to name in CancelJob.
-        device.calls = []
-        device.job = "<JobId>none</JobId><JobToken>token</JobToken>"
-        XCTAssertThrowsError(try scanner.read(ScanSettings(), cancel: Cancellation()))
-        XCTAssertEqual(device.calls, ["GetScannerElementsRequest", "CreateScanJobRequest"])
+        for id in [
+            "<JobId>none</JobId>", "<JobId>0</JobId>", "<JobId>2147483649</JobId>",
+            "<JobId>4294967295</JobId>", "<JobId>+17</JobId>", "<JobId>17<x/></JobId>",
+            "<JobId><x>17</x></JobId>", "<o:JobId xmlns:o=\"urn:other\">17</o:JobId>",
+            "<JobId>17</JobId><JobId>17</JobId>",
+        ] {
+            device.calls = []
+            device.job = id + "<JobToken>token</JobToken>"
+            XCTAssertThrowsError(try scanner.read(ScanSettings(), cancel: Cancellation()), id)
+            XCTAssertEqual(device.calls, ["GetScannerElementsRequest", "CreateScanJobRequest"], id)
+        }
+    }
+
+    func testAdjustedScanRegionCancelsBeforeRetrieval() throws {
+        // One inch from the left: 1000, 500, 2000 and 3000 mils in the ticket.
+        let settings = try ScanSettings(region: ScanRegion(x: 300, y: 150, width: 600, height: 900))
+        func region(_ x: Int?, _ y: Int?, _ width: String, _ height: Int) -> String {
+            let offsets = [("X", x), ("Y", y)].map { axis, value in
+                value.map { "<ScanRegion\(axis)Offset>\($0)</ScanRegion\(axis)Offset>" } ?? ""
+            }.joined()
+            return """
+                <ScanRegion>\(offsets)<ScanRegionWidth>\(width)</ScanRegionWidth>
+                <ScanRegionHeight>\(height)</ScanRegionHeight></ScanRegion>
+                """
+        }
+        let kept = region(1000, 500, "2000", 3000)
+        let cases = [
+            ("", true), (kept, true),
+            // The scanner's pixel grid at 300 dpi moves an edge by 3 mils at most.
+            (region(1003, 497, "2003", 2997), true), (region(1004, 500, "2000", 3000), false),
+            // Like its image, the selection can end before an unscanned strip
+            // of a quarter inch, or an eighth of a shorter length.
+            (region(1000, 500, "1750", 2750), true), (region(1000, 500, "1746", 3000), false),
+            (region(1000, 500, "2000", 2746), false), (region(1000, 500, "2004", 3000), false),
+            // The whole input media, with or without its zero offsets.
+            (region(0, 0, "3000", 3500), true), (region(nil, nil, "3000", 3500), true),
+            // Another part of the page of the same or another size.
+            (region(0, 500, "2000", 3000), false), (region(1000, 0, "2000", 3000), false),
+            (region(nil, nil, "2000", 3000), false), (region(1000, 500, "1000", 3000), false),
+            (region(1000, 500, "2000", 1500), false), (region(0, 0, "8500", 11680), false),
+            (region(1000, 500, "wide", 3000), false), (kept + kept, false),
+        ]
+        for (reported, accepted) in cases {
+            device.calls = []
+            device.job =
+                Fixture.job + """
+                    <DocumentFinalParameters><MediaSides><MediaFront>
+                    <Resolution><Width>300</Width></Resolution>\(reported)
+                    </MediaFront></MediaSides></DocumentFinalParameters>
+                    """
+            if accepted {
+                XCTAssertNoThrow(try scanner.read(settings, cancel: Cancellation()), reported)
+                XCTAssertEqual(device.calls.last, "RetrieveImageRequest", reported)
+            } else {
+                XCTAssertThrowsError(try scanner.read(settings, cancel: Cancellation()), reported)
+                XCTAssertEqual(
+                    device.calls, ["GetScannerElementsRequest", "CreateScanJobRequest", "CancelJobRequest"],
+                    reported)
+            }
+        }
     }
 
     func testInterruptedCreationCancelsExactlyOnce() {

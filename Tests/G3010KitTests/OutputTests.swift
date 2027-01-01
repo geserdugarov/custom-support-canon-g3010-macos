@@ -27,6 +27,15 @@ extension ScanFixtures {
         XCTAssertTrue(CGImageDestinationFinalize(target))
         return output as Data
     }
+
+    /// Settings for a reply of the given pixel size at 300 dpi.
+    static func settings(
+        _ width: Int = 300, _ height: Int = 150, color: ScanColor = .color, format: ScanFormat = .jpeg
+    ) throws -> ScanSettings {
+        try ScanSettings(color: color, format: format, region: ScanRegion(width: width, height: height))
+    }
+
+    static var square: ScanSettings { get throws { try settings(600, 600) } }
 }
 
 final class OutputTests: XCTestCase {
@@ -84,7 +93,7 @@ final class OutputTests: XCTestCase {
         let region = ScanRegion(x: 5, y: 5, width: 200, height: 200)
         let settings = try ScanSettings(dpi: 150, format: .png, region: region)
         let ticket = try region.wsd(on: Platen(width: 8500, height: 11680))
-        XCTAssertEqual(ticket, ScanRegion(x: 17, y: 17, width: 666, height: 666))
+        XCTAssertEqual(ticket, ScanRegion(x: 17, y: 17, width: 666, height: 666, unitsPerInch: 1000))
         let page = CGRect(x: 0, y: 0, width: 100, height: 100)
         let cropped = try ScanFixtures.sample(width: 100, height: 100, highlight: page)
         for geometry in [nil, ticket] {
@@ -111,7 +120,7 @@ final class OutputTests: XCTestCase {
             try assertOnlyHighlight(frame.convert(), size: edges.size)
         }
         // Without an offset an exact axis says nothing about the other one.
-        let flush = ScanRegion(x: 0, y: 17, width: 666, height: 666)
+        let flush = ScanRegion(x: 0, y: 17, width: 666, height: 666, unitsPerInch: 1000)
         let page = CGRect(x: 0, y: 0, width: 100, height: 100)
         let cropped = try ScanFixtures.sample(width: 100, height: 101, highlight: page)
         let frame = ScanImage(bytes: cropped, settings: settings, regionInMils: flush)
@@ -124,7 +133,7 @@ final class OutputTests: XCTestCase {
         let region = ScanRegion(x: 1, y: 5, width: 200, height: 200)
         let settings = try ScanSettings(dpi: 150, format: .png, region: region)
         let ticket = try region.wsd(on: Platen(width: 8500, height: 11680))
-        XCTAssertEqual(ticket, ScanRegion(x: 3, y: 17, width: 667, height: 666))
+        XCTAssertEqual(ticket, ScanRegion(x: 3, y: 17, width: 667, height: 666, unitsPerInch: 1000))
         let edges = CGRect(x: 0, y: 3, width: 101, height: 98)
         let full = try ScanFixtures.sample(width: 101, height: 101, highlight: edges)
         let frame = ScanImage(bytes: full, settings: settings, regionInMils: ticket)
@@ -147,9 +156,46 @@ final class OutputTests: XCTestCase {
         XCTAssertThrowsError(try ScanImage.convert(ScanFixtures.sample(height: 80), settings: offset))
         // Without a margin a short axis is the same in both readings.
         let flush = try ScanSettings(format: .png, region: ScanRegion(x: 50, width: 100, height: 80))
-        let short = CGRect(x: 50, y: 0, width: 100, height: 70)
-        let full = try ScanFixtures.sample(height: 70, highlight: short)
+        let short = CGRect(x: 50, y: 0, width: 100, height: 76)
+        let full = try ScanFixtures.sample(height: 76, highlight: short)
         try assertOnlyHighlight(ScanImage.convert(full, settings: flush), size: short.size)
+    }
+
+    func testUndersizedReplyIsRejectedOnEitherAxis() throws {
+        // Half the negotiated length on both axes is a quarter of the page.
+        let a4 = try ScanSettings(format: .pdf)
+        let ticket = try a4.region.wsd(on: Platen(width: 8500, height: 11680))
+        for (width, height) in [(1240, 1752), (2480, 1752), (1240, 3504)] {
+            let reply = try ScanFixtures.sample(width: width, height: height)
+            for geometry in [nil, ticket] {
+                let frame = ScanImage(bytes: reply, settings: a4, regionInMils: geometry)
+                XCTAssertThrowsError(try frame.convert(), "\(width) × \(height)")
+            }
+        }
+        // An unscanned strip at the end of the bed is at most a quarter inch,
+        // which is 75 pixels of this 2480 × 3504 pixel page.
+        for (width, height, accepted) in [(2405, 3429, true), (2404, 3504, false), (2480, 3428, false)] {
+            let reply = try ScanFixtures.sample(width: width, height: height)
+            let frame = ScanImage(bytes: reply, settings: a4, regionInMils: ticket)
+            XCTAssertEqual((try? frame.convert()) != nil, accepted, "\(width) × \(height)")
+        }
+    }
+
+    func testSmallSelectionCanLoseAnEighthOfItsLength() throws {
+        // Both readings of a reply have the same lower bound: the selection
+        // at the origin of the bed, and a page the scanner cropped itself.
+        for origin in [0, 50] {
+            let region = ScanRegion(x: origin, y: origin, width: 80, height: 80)
+            let settings = try ScanSettings(format: .png, region: region)
+            for (width, height) in [(70, 80), (80, 70), (69, 80), (80, 69)] {
+                let accepted = min(width, height) == 70
+                let page = CGRect(x: 0, y: 0, width: width, height: height)
+                let reply = try ScanFixtures.sample(width: width, height: height, highlight: page)
+                let result = try? ScanImage.convert(reply, settings: settings)
+                XCTAssertEqual(result != nil, accepted, "\(width) × \(height) at \(origin)")
+                if let result { try assertOnlyHighlight(result, size: page.size) }
+            }
+        }
     }
 
     func testOddPixelSelectionAt600DpiKeepsEveryRequestedPixel() throws {
@@ -166,7 +212,7 @@ final class OutputTests: XCTestCase {
                 """))
         XCTAssertEqual(settings.region, ScanRegion(x: 1, y: 3, width: 601, height: 301, unitsPerInch: 600))
         let ticket = try settings.region.wsd(on: Platen(width: 8500, height: 11680))
-        XCTAssertEqual(ticket, ScanRegion(x: 2, y: 5, width: 1001, height: 502))
+        XCTAssertEqual(ticket, ScanRegion(x: 2, y: 5, width: 1001, height: 502, unitsPerInch: 1000))
         let rect = CGRect(x: 1, y: 3, width: 601, height: 301)
         let full = try ScanFixtures.sample(width: 602, height: 304, highlight: rect)
         let page = CGRect(origin: .zero, size: rect.size)
@@ -182,7 +228,7 @@ final class OutputTests: XCTestCase {
     func testCropRejectsAmbiguousMarginsAndDisablesFullFrameJPEGPassThrough() throws {
         let settings = try ScanSettings(region: ScanRegion(x: 50, y: 10, width: 100, height: 80))
         XCTAssertThrowsError(try ScanImage.convert(ScanFixtures.sample(width: 120), settings: settings))
-        let jpeg = try ScanImage.convert(ScanFixtures.sample(), settings: ScanSettings())
+        let jpeg = try ScanImage.convert(ScanFixtures.sample(), settings: ScanFixtures.settings())
         let crop = try ScanImage.convert(jpeg, settings: settings)
         let source = try XCTUnwrap(CGImageSourceCreateWithData(crop as CFData, nil))
         let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
@@ -196,7 +242,7 @@ final class OutputTests: XCTestCase {
         let sample = try ScanFixtures.sample()
         for (format, type) in [(ScanFormat.jpeg, UTType.jpeg), (.png, .png), (.tiff, .tiff)] {
             for mode in ScanColor.allCases {
-                let settings = try ScanSettings(color: mode, format: format)
+                let settings = try ScanFixtures.settings(color: mode, format: format)
                 let page = try ScanImage.convert(sample, settings: settings)
                 let source = try XCTUnwrap(CGImageSourceCreateWithData(page as CFData, nil))
                 XCTAssertEqual(CGImageSourceGetType(source) as String?, type.identifier)
@@ -214,19 +260,22 @@ final class OutputTests: XCTestCase {
     }
 
     func testTruncatedJPEGIsRejectedBeforePassThroughOrConversion() throws {
-        let settings = try ScanSettings()
+        let settings = try ScanFixtures.square
         let jpeg = try ScanImage.convert(ScanFixtures.sample(width: 600, height: 600), settings: settings)
         XCTAssertEqual(try ScanImage.convert(jpeg, settings: settings), jpeg)
         for format in ScanFormat.allCases {
-            let target = try ScanSettings(format: format)
+            let target = try ScanFixtures.settings(600, 600, format: format)
+            XCTAssertNoThrow(try ScanImage.convert(jpeg, settings: target))
             XCTAssertThrowsError(try ScanImage.convert(jpeg.prefix(jpeg.count / 2), settings: target))
             XCTAssertThrowsError(try ScanImage.convert(jpeg.dropLast(), settings: target))
         }
     }
 
     func testPDFHasCorrectPhysicalDimensions() throws {
+        // 300 × 150 pixels at 150 dpi are 2 × 1 inches.
+        let area = ScanRegion(width: 600, height: 300)
         let bytes = try ScanImage.convert(
-            ScanFixtures.sample(), settings: ScanSettings(dpi: 150, format: .pdf))
+            ScanFixtures.sample(), settings: ScanSettings(dpi: 150, format: .pdf, region: area))
         let provider = try XCTUnwrap(CGDataProvider(data: bytes as CFData))
         let document = try XCTUnwrap(CGPDFDocument(provider))
         XCTAssertEqual(document.numberOfPages, 1)

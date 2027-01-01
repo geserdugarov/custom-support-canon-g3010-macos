@@ -20,7 +20,8 @@ struct Bridge: Equatable {
 
     static func select(_ args: [String], previous: Bridge? = nil) throws -> Bridge {
         let options = try Options(args, values: Options.printer.union(["--uuid"]))
-        let printer = try PrinterLookup().select(host: options.host, queue: options.queue)
+        let printer = try PrinterLookup().select(
+            host: options.host, queue: options.queue, named: options["--queue"] != nil)
         let uuid = try options.uuid
         let saved = previous?.host == printer.host ? previous?.uuid : nil
         return Bridge(host: printer.host, uuid: uuid ?? printer.uuid ?? saved ?? UUID())

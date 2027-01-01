@@ -44,7 +44,7 @@ struct WSScanner {
         do {
             let job = try WSJob(creation)
             try cancel.check()
-            try ticket.validateResolution(in: creation)
+            try ticket.validateFinalParameters(in: creation)
             let (response, multipart) = try send(.retrieve, job.retrieval, cancel: cancel)
             guard let multipart else { throw Problem("Missing WS-Scan image attachment.") }
             try cancel.check()

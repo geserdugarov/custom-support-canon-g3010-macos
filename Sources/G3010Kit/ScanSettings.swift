@@ -49,6 +49,10 @@ struct ScanRegion: Equatable, Sendable {
         else { throw Problem("The requested scan region is outside the flatbed.") }
     }
 
+    /// The bed can end in a narrow strip that is never scanned. A selection
+    /// can lose a quarter inch there, or an eighth of a shorter length.
+    static func unscanned(of length: Int, unitsPerInch: Int) -> Int { min(unitsPerInch / 4, length / 8) }
+
     /// WS-Scan uses thousandths of an inch. Round the edges once and clip
     /// nominal A4/Letter sizes to the device's actual imageable area.
     func wsd(on bed: Platen) throws -> ScanRegion {
@@ -58,10 +62,12 @@ struct ScanRegion: Equatable, Sendable {
         let top = mils(y)
         let w = min(mils(x + width), bed.width) - left
         let h = min(mils(y + height), bed.height) - top
-        guard w >= bed.minWidth, h >= bed.minHeight else {
+        // The platen minimum is the smallest document. That is the input
+        // media, which reaches the far edges of the selection.
+        guard w >= 1, h >= 1, left + w >= bed.minWidth, top + h >= bed.minHeight else {
             throw Problem("The selected area is too small or outside the scanner's usable bed.")
         }
-        return ScanRegion(x: left, y: top, width: w, height: h)
+        return ScanRegion(x: left, y: top, width: w, height: h, unitsPerInch: 1000)
     }
 }
 

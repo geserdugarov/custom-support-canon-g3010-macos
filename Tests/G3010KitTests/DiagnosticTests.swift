@@ -25,5 +25,7 @@ final class DiagnosticTests: XCTestCase {
         XCTAssertTrue(try ScanCommand(["--list"]).preferSaved)
         XCTAssertFalse(try ScanCommand(["--host", "pixma.local"]).preferSaved)
         XCTAssertFalse(try ScanCommand(["--queue", "Office"]).preferSaved)
+        XCTAssertTrue(try ScanCommand(["--queue", "Office"]).queueNamed)
+        XCTAssertFalse(try ScanCommand(["--host", "pixma.local"]).queueNamed)
     }
 }

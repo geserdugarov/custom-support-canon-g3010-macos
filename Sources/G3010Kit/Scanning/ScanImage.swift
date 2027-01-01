@@ -72,7 +72,7 @@ struct ScanImage {
     private func selection(in image: CGImage) throws -> CGImage {
         let invalid = Problem("The returned image does not match the requested scan region.")
         let r = regionInMils ?? settings.region
-        let scale = regionInMils == nil ? settings.region.unitsPerInch : 1000
+        let scale = r.unitsPerInch
         func pixels(_ units: Int) -> Int { (units * settings.dpi + scale / 2) / scale }
         /// The pixels to keep on one axis when the reply holds the whole input
         /// `media` and when it is an already cropped `page`, where each fits.
@@ -84,10 +84,13 @@ struct ScanImage {
             // A scanner that crops sizes the page from the region length.
             // The difference of two rounded edges can be a pixel off.
             let size = max(1, pixels(length))
+            // A reply that is shorter than the unscanned strip allows has
+            // lost part of the page.
+            let least = size - ScanRegion.unscanned(of: size, unitsPerInch: settings.dpi)
             // Without a margin a short reply starts at the same pixel either way.
-            let fits = origin < extent && (origin == 0 || extent >= end - 1)
+            let fits = origin < extent && extent >= (origin == 0 ? least : end - 1)
             let media = fits ? origin..<min(end, extent) : nil
-            let page = extent <= size + 1 ? 0..<min(size, extent) : nil
+            let page = (least...(size + 1)).contains(extent) ? 0..<min(size, extent) : nil
             // The media length is evidence of whole media only where a cropped
             // page has another length, even if the offset rounds to no pixels.
             return (media, page, extent == end && end != size)

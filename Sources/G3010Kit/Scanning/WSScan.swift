@@ -74,17 +74,18 @@ struct WSJob: Equatable {
     /// CancelJob needs only the job number. Read it on its own, so that a
     /// reply with an unusable token still names the job the scanner holds.
     static func id(in response: Element) throws -> UInt32 {
-        guard let value = try UInt32(response.required("JobId").text) else {
+        // WS-Scan numbers its jobs from 1 through 2^31.
+        guard let value = try? response.number("JobId"), (1...2_147_483_648).contains(value) else {
             throw Problem("Invalid WS-Scan job number.")
         }
-        return value
+        return UInt32(value)
     }
 
     static func cancellation(_ id: UInt32) -> String { "<w:JobId>\(id)</w:JobId>" }
 
     init(_ response: Element) throws {
         id = try Self.id(in: response)
-        let token = try response.required("JobToken").content
+        let token = try response.scalar("JobToken").content
         guard (1...4096).contains(token.utf8.count) else { throw Problem("Invalid WS-Scan job token.") }
         self.token = token
     }
@@ -104,18 +105,63 @@ struct WSTicket {
     let regionInMils: ScanRegion
     let dpi: Int
 
-    func validateResolution(in response: Element) throws {
+    func validateFinalParameters(in response: Element) throws {
         // MustHonor covers devices that omit the final parameters. If the
-        // scanner reports its settings, verify both axes before retrieval.
+        // scanner reports its settings, verify them before retrieval.
         guard response["DocumentFinalParameters"] != nil else { return }
-        let resolution = try response.required("DocumentFinalParameters")
-            .required("MediaSides").required("MediaFront").required("Resolution")
-        let width = try Int(resolution.required("Width").text)
+        let front = try response.required("DocumentFinalParameters")
+            .required("MediaSides").required("MediaFront")
+        let resolution = try front.required("Resolution")
+        let width = try resolution.number("Width")
         // WS-Scan defines an omitted Height as equal to Width.
-        let height = try resolution["Height"] == nil ? width : Int(resolution.required("Height").text)
-        guard width == dpi, height == dpi else {
+        guard width == dpi, try resolution.number("Height", fallback: width) == dpi else {
             throw Problem("The scanner did not honor the requested \(dpi) dpi resolution.")
         }
+        // A scanner that cannot fulfill a region reports the one it will use.
+        guard front["ScanRegion"] != nil else { return }
+        let area = try front.required("ScanRegion")
+        let used = try ScanRegion(
+            x: area.number("ScanRegionXOffset", fallback: 0),
+            y: area.number("ScanRegionYOffset", fallback: 0),
+            width: area.number("ScanRegionWidth"), height: area.number("ScanRegionHeight"),
+            unitsPerInch: 1000)
+        // The scanner's own pixel grid can move an edge by one pixel.
+        let pixel = 1000 / dpi
+        func spans(_ offset: Int, _ length: Int, from origin: Int, _ size: Int, short: Int = 0) -> Bool {
+            abs(offset - origin) <= pixel && ((size - short - pixel)...(size + pixel)).contains(length)
+        }
+        // The reply is the selection, which like its image can end before an
+        // unscanned strip, or the whole input media around it, which the
+        // converter crops. Any other area is another part of the page.
+        let r = regionInMils
+        func strip(_ size: Int) -> Int { ScanRegion.unscanned(of: size, unitsPerInch: r.unitsPerInch) }
+        let kept =
+            spans(used.x, used.width, from: r.x, r.width, short: strip(r.width))
+            && spans(used.y, used.height, from: r.y, r.height, short: strip(r.height))
+        let media =
+            spans(used.x, used.width, from: 0, r.x + r.width)
+            && spans(used.y, used.height, from: 0, r.y + r.height)
+        guard kept || media else { throw Problem("The scanner changed the requested scan area.") }
+    }
+}
+
+extension Element {
+    /// One WS-Scan element that holds a single value and no markup.
+    fileprivate func scalar(_ name: String) throws -> Element {
+        let item = try required(name)
+        guard item.namespace == WSOperation.scan, item.children.isEmpty else {
+            throw Problem("Unexpected WS-Scan \(name) element.")
+        }
+        return item
+    }
+
+    fileprivate func number(_ name: String, fallback: Int? = nil) throws -> Int {
+        if self[name] == nil, let fallback { return fallback }
+        let text = try scalar(name).text
+        guard text.utf8.allSatisfy({ (48...57).contains($0) }), let value = Int(text) else {
+            throw Problem("Invalid WS-Scan \(name) value.")
+        }
+        return value
     }
 }
 

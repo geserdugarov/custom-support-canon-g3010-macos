@@ -108,7 +108,8 @@ struct PrinterLookup {
     var inspect: (QueueName) throws -> QueueInfo? = CUPS.inspect
     var discover: () throws -> Printer = { try Bonjour.discover() }
 
-    func select(host: PrinterHost?, queue: QueueName) throws -> Printer {
+    /// `named` marks a queue the user chose, as opposed to the default name.
+    func select(host: PrinterHost?, queue: QueueName, named: Bool) throws -> Printer {
         if let host { return Printer(host: host) }
         // Scanning also works on machines without a print service.
         if let info = try? inspect(queue) {
@@ -120,6 +121,12 @@ struct PrinterLookup {
                         "Bonjour found a different printer than \(queue). Verify it or supply --host.")
                 }
                 return printer
+            }
+            // A chosen queue has to name its printer. Only the default service
+            // without a UUID is the one that Bonjour discovery resolves.
+            guard !named || info.deviceURI == Printer.serviceURI else {
+                throw Problem(
+                    "\(queue) does not point to a G3010 address this tool recognizes. Supply --host.")
             }
         }
         return try discover()

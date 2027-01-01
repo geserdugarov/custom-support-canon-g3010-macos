@@ -2,7 +2,7 @@
 
 ## What runs
 
-The source build calls the local Apple toolchain. There is no network bootstrap, package dependency resolver for external libraries, shell evaluation of printer responses or downloaded backend. The app starts its own CLI by absolute path. Queue management uses the system CUPS library, `/usr/sbin/lpadmin` and `/usr/bin/lp`. Login-service changes go through `/bin/launchctl` in the signed-in user's GUI session.
+The source build calls the local Apple toolchain. There is no network bootstrap, package dependency resolver for external libraries, shell evaluation of printer responses or downloaded backend. The app starts its own CLI by absolute path. Queue management uses the system CUPS library, `/usr/sbin/lpadmin`, `/usr/sbin/cupsreject`, `/usr/sbin/cupsaccept` and `/usr/bin/lp`. Login-service changes go through `/bin/launchctl` in the signed-in user's GUI session.
 
 The installer contains no scripts. Creating an unshared CUPS queue, changing the default, printing a test page, acquiring a page and installing a login service are separate actions. The software never asks for printer administrator credentials. Leave Gatekeeper and System Integrity Protection enabled.
 

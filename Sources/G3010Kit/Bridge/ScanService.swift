@@ -46,6 +46,8 @@ private struct Job {
     let cancel = Cancellation()
     let settings: ScanSettings
     let created: TimeInterval
+    /// The last request for the page or change of state.
+    var used: TimeInterval
     var state = State.pending
     var path: String { "/eSCL/ScanJobs/" + id }
 
@@ -117,7 +119,7 @@ final class ScanService: @unchecked Sendable {
 
     private func prune() {
         let cutoff = now() - 300
-        jobs = jobs.filter { $0.key == active || $0.value.created > cutoff }
+        jobs = jobs.filter { $0.key == active || $0.value.used > cutoff }
     }
 
     private func status() -> BridgeReply {
@@ -147,7 +149,8 @@ final class ScanService: @unchecked Sendable {
                 jobs.removeValue(forKey: oldest.id)
             }
             guard !stopping, jobs.count < 16 else { throw BridgeReply(503) }
-            let job = Job(settings: settings, created: now())
+            let time = now()
+            let job = Job(settings: settings, created: time, used: time)
             jobs[job.id] = job
             return BridgeReply(201, location: job.path)
         }
@@ -165,6 +168,8 @@ final class ScanService: @unchecked Sendable {
         let job = try lock.withLock {
             prune()
             guard !stopping, let job = jobs[id] else { throw BridgeReply(404) }
+            // A client that is told to retry has to find the job again.
+            jobs[id]?.used = now()
             switch job.state {
             case .complete, .cancelled: throw BridgeReply(404)
             case .aborted: throw BridgeReply(409)
@@ -179,6 +184,7 @@ final class ScanService: @unchecked Sendable {
         let result = Result { try scan(job.settings, job.cancel) }
         return lock.withLock {
             active = nil
+            jobs[id]?.used = now()
             guard !job.cancel.cancelled else {
                 jobs[id]?.state = .cancelled
                 return BridgeReply(404)

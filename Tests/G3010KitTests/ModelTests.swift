@@ -33,11 +33,14 @@ final class ModelTests: XCTestCase {
 
     func testPhysicalBoundsAndRounding() throws {
         let bed = Platen(width: 8500, height: 11680)
-        XCTAssertEqual(try Paper.full.region.wsd(on: bed), ScanRegion(width: 8500, height: 11680))
-        XCTAssertEqual(try Paper.a4.region.wsd(on: bed), ScanRegion(width: 8267, height: 11680))
-        XCTAssertEqual(try Paper.letter.region.wsd(on: bed), ScanRegion(width: 8500, height: 11000))
+        func mils(x: Int = 0, y: Int = 0, _ width: Int, _ height: Int) -> ScanRegion {
+            ScanRegion(x: x, y: y, width: width, height: height, unitsPerInch: 1000)
+        }
+        XCTAssertEqual(try Paper.full.region.wsd(on: bed), mils(8500, 11680))
+        XCTAssertEqual(try Paper.a4.region.wsd(on: bed), mils(8267, 11680))
+        XCTAssertEqual(try Paper.letter.region.wsd(on: bed), mils(8500, 11000))
         let crop = ScanRegion(x: 1, y: 30, width: 10, height: 150)
-        XCTAssertEqual(try crop.wsd(on: bed), ScanRegion(x: 3, y: 100, width: 34, height: 500))
+        XCTAssertEqual(try crop.wsd(on: bed), mils(x: 3, y: 100, 34, 500))
         XCTAssertThrowsError(try crop.wsd(on: Platen(width: 8500, height: 11680, minWidth: 100)))
         XCTAssertThrowsError(try ScanRegion(x: 2550, width: 1, height: 1).wsd(on: bed))
         XCTAssertThrowsError(try ScanSettings(region: ScanRegion(x: Int.max, width: 1, height: 5)))
@@ -46,5 +49,19 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(try ScanSettings().region, Paper.a4.region)
         XCTAssertEqual(ScanFormat(extension: "JPG"), .jpeg)
         XCTAssertEqual(ScanFormat(extension: "tif"), .tiff)
+    }
+
+    func testPlatenMinimumAppliesToTheInputMediaAndNotTheSelection() throws {
+        // The smallest document is one inch square. A smaller selection is
+        // fine where its far edges are that far from the origin of the bed.
+        let bed = Platen(width: 8500, height: 11680, minWidth: 1000, minHeight: 1000)
+        XCTAssertEqual(
+            try ScanRegion(x: 270, y: 270, width: 30, height: 30).wsd(on: bed),
+            ScanRegion(x: 900, y: 900, width: 100, height: 100, unitsPerInch: 1000))
+        XCTAssertNoThrow(try ScanRegion(width: 300, height: 300).wsd(on: bed))
+        // Each axis of the media is checked on its own.
+        XCTAssertThrowsError(try ScanRegion(x: 269, y: 270, width: 30, height: 30).wsd(on: bed))
+        XCTAssertThrowsError(try ScanRegion(x: 270, y: 269, width: 30, height: 30).wsd(on: bed))
+        XCTAssertThrowsError(try ScanRegion(width: 299, height: 300).wsd(on: bed))
     }
 }

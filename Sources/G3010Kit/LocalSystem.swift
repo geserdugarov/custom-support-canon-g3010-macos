@@ -6,6 +6,7 @@ struct QueueInfo: Equatable {
     let location: String
     let shared: Bool?
     let pendingJobs: Int?
+    var accepting: Bool? = nil
 
     static let marker = "G3010 for Mac (managed by g3010)"
     var managed: Bool {
@@ -49,10 +50,12 @@ enum CUPS {
         }
         let sharing = ippFindAttribute(response, "printer-is-shared", IPP_TAG_BOOLEAN)
         let jobs = ippFindAttribute(response, "queued-job-count", IPP_TAG_INTEGER)
+        let accepting = ippFindAttribute(response, "printer-is-accepting-jobs", IPP_TAG_BOOLEAN)
         return QueueInfo(
             deviceURI: string("device-uri"), location: string("printer-location"),
             shared: sharing.map { ippGetBoolean($0, 0) != 0 },
-            pendingJobs: jobs.map { Int(ippGetInteger($0, 0)) })
+            pendingJobs: jobs.map { Int(ippGetInteger($0, 0)) },
+            accepting: accepting.map { ippGetBoolean($0, 0) != 0 })
     }
 }
 

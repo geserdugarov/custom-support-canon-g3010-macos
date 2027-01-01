@@ -93,11 +93,22 @@ struct Agent {
 
     func start() throws {
         let bridge = try requireInstalled()
-        if try !loaded() {
+        let running = try loaded()
+        if !running {
             try checkPort()
             try bootstrap()
         }
-        try waitUntilReady(bridge.uuid)
+        do {
+            try waitUntilReady(bridge.uuid)
+        } catch let original {
+            // KeepAlive would keep relaunching an agent that never got ready.
+            // One that was already loaded is not this call's to stop.
+            guard !running else { throw original }
+            do { try unload() } catch {
+                throw Problem("\(original) Could not unload the agent again (\(error)).")
+            }
+            throw original
+        }
     }
 
     func stop() throws {

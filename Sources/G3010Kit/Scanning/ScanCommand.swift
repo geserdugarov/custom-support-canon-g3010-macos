@@ -4,6 +4,7 @@ struct ScanCommand {
     let host: PrinterHost?
     let preferSaved: Bool
     let queue: QueueName
+    let queueNamed: Bool
     let probeOnly: Bool
     let settings: ScanSettings
     let output: ScanOutput
@@ -12,8 +13,9 @@ struct ScanCommand {
         let scanOptions: Set<String> = ["--resolution", "--mode", "--paper", "--format", "--output"]
         let options = try Options(args, values: Options.printer.union(scanOptions), flags: ["--list"])
         host = try options.host
-        preferSaved = host == nil && options["--queue"] == nil
         queue = try options.queue
+        queueNamed = options["--queue"] != nil
+        preferSaved = host == nil && !queueNamed
         probeOnly = options.has("--list")
         guard !probeOnly || scanOptions.allSatisfy({ options[$0] == nil }) else {
             throw Problem("Use --list with printer options only.")
@@ -45,7 +47,7 @@ struct ScanCommand {
 
     func run() throws {
         let selected = preferSaved ? try AgentFiles().configuration()?.host : host
-        let printer = try PrinterLookup().select(host: selected, queue: queue)
+        let printer = try PrinterLookup().select(host: selected, queue: queue, named: queueNamed)
         if probeOnly { return try Diagnostics.scanner(printer.host) }
         let scanner = try WSScanner(host: printer.host)
         let cancel = Cancellation()

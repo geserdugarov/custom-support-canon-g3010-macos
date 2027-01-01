@@ -6,6 +6,16 @@ final class PrintingTests: XCTestCase {
     private struct Scheduler {
         var installed: QueueInfo?
         var calls: [SystemCommand] = []
+        /// Jobs submitted after the first check and before the queue closes.
+        var lateJobs = 0
+        var failing: Set<String> = []
+
+        mutating func update(jobs: Int? = nil, accepting: Bool) {
+            guard let queue = installed else { return }
+            installed = QueueInfo(
+                deviceURI: queue.deviceURI, location: queue.location, shared: queue.shared,
+                pendingJobs: jobs ?? queue.pendingJobs, accepting: accepting)
+        }
     }
     private let queue = try! QueueName("Lab_A")
     private let printer = Printer(host: try! PrinterHost("printer.local"))
@@ -16,14 +26,28 @@ final class PrintingTests: XCTestCase {
             inspect: { _ in self.scheduler.installed }, available: { _ in true },
             execute: { command in
                 self.scheduler.calls.append(command)
+                let tool = URL(fileURLWithPath: command.path).lastPathComponent
+                let step = command.arguments.contains("-x") ? "remove" : tool
+                if self.scheduler.failing.contains(step) { throw Problem("\(step) failed") }
                 if command.arguments.contains("-p") {
                     self.scheduler.installed = QueueInfo(
                         deviceURI: self.printer.printURI, location: QueueInfo.marker,
-                        shared: false, pendingJobs: 0)
-                } else if command.arguments.contains("-x") {
+                        shared: false, pendingJobs: 0, accepting: true)
+                } else if tool == "cupsreject" {
+                    self.scheduler.update(jobs: self.scheduler.lateJobs, accepting: false)
+                } else if tool == "cupsaccept" {
+                    self.scheduler.update(accepting: true)
+                } else if step == "remove" {
                     self.scheduler.installed = nil
                 }
             }, report: { _ in })
+    }
+
+    private var steps: [String] {
+        scheduler.calls.map { command in
+            let name = URL(fileURLWithPath: command.path).lastPathComponent
+            return command.arguments.contains("-x") ? "remove" : name
+        }
     }
 
     func testQueueDefaultsAndRemoval() throws {
@@ -45,8 +69,64 @@ final class PrintingTests: XCTestCase {
         XCTAssertEqual(scheduler.calls.count, 1)
         try tools.uninstall(queue: queue, confirmed: true, dryRun: false)
         try tools.uninstall(queue: queue, confirmed: true, dryRun: false)
-        XCTAssertEqual(scheduler.calls.count, 2)
+        XCTAssertEqual(steps, ["lpadmin", "cupsreject", "remove"])
+        XCTAssertEqual(scheduler.calls[1].path, "/usr/sbin/cupsreject")
+        XCTAssertEqual(scheduler.calls[1].arguments, ["-h", CUPS.socket, "Lab_A"])
         XCTAssertEqual(scheduler.calls.last?.arguments.suffix(2), ["-x", "Lab_A"])
+    }
+
+    func testRemovalClosesTheQueueAndKeepsAJobThatArrivesMeanwhile() throws {
+        let tools = mock()
+        try tools.install(printer, queue: queue, setDefault: false, test: false, dryRun: false)
+        scheduler.calls = []
+        scheduler.lateJobs = 1
+        XCTAssertThrowsError(try tools.uninstall(queue: queue, confirmed: true, dryRun: false))
+        XCTAssertEqual(steps, ["cupsreject", "cupsaccept"])
+        XCTAssertEqual(scheduler.calls[1].path, "/usr/sbin/cupsaccept")
+        XCTAssertEqual(scheduler.calls[1].arguments, ["-h", CUPS.socket, "Lab_A"])
+        XCTAssertEqual(scheduler.installed?.pendingJobs, 1)
+        XCTAssertEqual(scheduler.installed?.accepting, true)
+    }
+
+    func testFailedRemovalRestoresThePreviousAcceptanceState() throws {
+        let tools = mock()
+        try tools.install(printer, queue: queue, setDefault: false, test: false, dryRun: false)
+        // Nothing changes when the queue cannot be closed.
+        scheduler.calls = []
+        scheduler.failing = ["cupsreject"]
+        XCTAssertThrowsError(try tools.uninstall(queue: queue, confirmed: true, dryRun: false))
+        XCTAssertEqual(steps, ["cupsreject"])
+        XCTAssertEqual(scheduler.installed?.accepting, true)
+
+        scheduler.calls = []
+        scheduler.failing = ["remove"]
+        XCTAssertThrowsError(try tools.uninstall(queue: queue, confirmed: true, dryRun: false)) {
+            XCTAssertEqual($0 as? Problem, Problem("remove failed"))
+        }
+        XCTAssertEqual(steps, ["cupsreject", "remove", "cupsaccept"])
+        XCTAssertEqual(scheduler.installed?.accepting, true)
+
+        // A queue that already rejected jobs is neither closed nor reopened.
+        scheduler.calls = []
+        scheduler.update(accepting: false)
+        XCTAssertThrowsError(try tools.uninstall(queue: queue, confirmed: true, dryRun: false))
+        XCTAssertEqual(steps, ["remove"])
+        XCTAssertEqual(scheduler.installed?.accepting, false)
+
+        // The user learns how to reopen a queue that stays closed.
+        scheduler.calls = []
+        scheduler.update(accepting: true)
+        scheduler.failing = ["remove", "cupsaccept"]
+        XCTAssertThrowsError(try tools.uninstall(queue: queue, confirmed: true, dryRun: false)) {
+            XCTAssertTrue("\($0)".contains("cupsaccept Lab_A"))
+        }
+        XCTAssertEqual(scheduler.installed?.accepting, false)
+
+        scheduler.calls = []
+        scheduler.failing = []
+        try tools.uninstall(queue: queue, confirmed: true, dryRun: false)
+        XCTAssertEqual(steps, ["remove"])
+        XCTAssertNil(scheduler.installed)
     }
 
     func testOptionalPrintAndDefaultOnlyAfterVerification() throws {
@@ -97,6 +177,10 @@ final class PrintingTests: XCTestCase {
             shared: false, pendingJobs: 0)
         XCTAssertThrowsError(
             try tools.install(printer, queue: queue, setDefault: false, test: false, dryRun: true))
+        // Without a known acceptance state there is nothing to restore.
+        scheduler.installed = QueueInfo(
+            deviceURI: printer.printURI, location: QueueInfo.marker, shared: false, pendingJobs: 0)
+        XCTAssertThrowsError(try tools.uninstall(queue: queue, confirmed: true, dryRun: false))
         XCTAssertTrue(scheduler.calls.isEmpty)
     }
 

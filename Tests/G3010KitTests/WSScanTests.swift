@@ -55,6 +55,17 @@ final class WSScanTests: XCTestCase {
         XCTAssertThrowsError(try WSJob(Element.parse(Data("<a><JobId>5</JobId></a>".utf8))))
     }
 
+    func testJobNumberRange() throws {
+        func id(_ text: String) throws -> UInt32 {
+            try WSJob.id(in: WSOperation.create.response(Fixture.reply(.create, "<JobId>\(text)</JobId>")).0)
+        }
+        XCTAssertEqual(try id("1"), 1)
+        XCTAssertEqual(try id(" 2147483648\n"), 2_147_483_648)
+        for text in ["0", "2147483649", "4294967295", "-1", "1.0", "0x11", "", "99999999999999999999"] {
+            XCTAssertThrowsError(try id(text), text)
+        }
+    }
+
     func testOpaqueJobTokensPreserveDecodedWhitespaceAndSizeLimit() throws {
         func job(_ token: String) throws -> WSJob {
             let body = "<JobId>17</JobId><JobToken>\(token)</JobToken>"

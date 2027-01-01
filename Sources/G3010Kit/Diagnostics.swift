@@ -52,8 +52,9 @@ enum Diagnostics {
         } catch { print("AirScan: \(error)") }
         if offline { return }
 
-        let selected = host ?? (options["--queue"] == nil ? saved?.host : nil)
-        let printer = try PrinterLookup().select(host: selected, queue: name)
+        let named = options["--queue"] != nil
+        let selected = host ?? (named ? nil : saved?.host)
+        let printer = try PrinterLookup().select(host: selected, queue: name, named: named)
         try scanner(printer.host)
     }
 

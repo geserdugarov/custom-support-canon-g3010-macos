@@ -95,6 +95,24 @@ final class AgentTests: XCTestCase {
         XCTAssertEqual(try files.backupBinary(), original)
     }
 
+    func testFailedStartUnloadsOnlyTheAgentItLoaded() throws {
+        let agent = agent()
+        try agent.install(bridge)
+        try agent.stop()
+        ready = false
+        XCTAssertThrowsError(try agent.start()) { XCTAssertEqual($0 as? Problem, Problem("timeout")) }
+        XCTAssertFalse(loaded)
+        XCTAssertEqual(try files.configuration(), bridge)
+        // An agent that was already loaded stays for the user to inspect.
+        loaded = true
+        XCTAssertThrowsError(try agent.start())
+        XCTAssertTrue(loaded)
+        ready = true
+        try agent.stop()
+        try agent.start()
+        XCTAssertTrue(loaded)
+    }
+
     func testFailedFirstInstallLeavesNoAgent() throws {
         let agent = agent()
         ready = false

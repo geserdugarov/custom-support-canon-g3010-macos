@@ -73,18 +73,21 @@ final class LoopbackTests: XCTestCase {
     }
 
     func testRealHTTPFromESCLThroughWSScanAndBack() throws {
-        let page = try createScanReturning(Fixture.sample())
+        // The posted crop is 4 × 6 inches at 150 dpi.
+        let page = try createScanReturning(Fixture.sample(width: 600, height: 900))
         let response = try get(page)
         XCTAssertEqual(response.status, 200)
         XCTAssertEqual(response.contentType, "image/png")
         let source = try XCTUnwrap(CGImageSourceCreateWithData(response.data as CFData, nil))
         let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
         XCTAssertEqual(image.colorSpace?.model, .monochrome)
+        XCTAssertEqual(image.width, 600)
+        XCTAssertEqual(image.height, 900)
         XCTAssertEqual(try get(page).status, 404)
     }
 
     func testCompleteMultipartWithTruncatedJPEGAbortsTheJob() throws {
-        let jpeg = try ScanImage.convert(Fixture.sample(width: 600, height: 600), settings: ScanSettings())
+        let jpeg = try ScanImage.convert(Fixture.sample(width: 600, height: 600), settings: Fixture.square)
         let page = try createScanReturning(jpeg.prefix(jpeg.count / 2))
         let response = try get(page)
         XCTAssertEqual(response.status, 409)
@@ -142,7 +145,7 @@ extension LoopbackTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let output = ScanOutput(url: directory.appendingPathComponent("page.jpeg"))
-        let settings = try ScanSettings()
+        let settings = try Fixture.square
         let jpeg = try ScanImage.convert(Fixture.sample(width: 600, height: 600), settings: settings)
         XCTAssertThrowsError(
             try output.write {
