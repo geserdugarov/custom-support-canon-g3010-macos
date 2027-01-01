@@ -83,6 +83,15 @@ struct Agent {
         throw Problem("The AirScan agent is still stopping.")
     }
 
+    /// launchd can stop the agent and then fail the query that confirms it.
+    /// One more query tells whether the agent is gone. It counts as loaded
+    /// while no query says so.
+    private func unloadOrConfirmGone() throws {
+        do { try unload() } catch let failure {
+            guard try !loaded() else { throw failure }
+        }
+    }
+
     private func bootstrap() throws {
         guard try launch(["bootstrap", domain, files.plist.path], false) == 0 else {
             throw Problem("Cannot start the AirScan agent in this login session.")
@@ -125,7 +134,8 @@ struct Agent {
         }
         let payload = try Data(contentsOf: executable)
         if cancel.cancelled { throw Problem("Interrupted. The AirScan agent was not changed.") }
-        var replacingFiles = false
+        // The files that the installation has replaced, once it has begun to.
+        var replaced: Set<AgentFiles.Part>?
         do {
             // launchd can stop the agent and then fail to confirm that it is
             // gone, so this is taken back like the steps after it.
@@ -134,16 +144,17 @@ struct Agent {
             // A foreground bridge for the same printer can answer the UUID
             // probe. Check for a conflicting listener after bootout.
             try checkPort()
-            replacingFiles = true
-            try files.install(bridge, executable: payload)
+            replaced = []
+            try files.install(bridge, executable: payload) { replaced?.insert($0) }
             try bootstrap()
             try waitUntilReady(bridge.uuid, cancel)
         } catch let original {
             // The interrupt that ended the installation does not end this.
             do {
-                if replacingFiles {
-                    try unload()
-                    try files.restore(previous, executable: backup)
+                if let replaced {
+                    // The files stay under a new agent that may be loaded.
+                    try unloadOrConfirmGone()
+                    try files.restore(previous, executable: backup, only: replaced)
                 }
                 // The previous agent is started where launchd holds none. One
                 // that could not be stopped is still loaded, with its files.

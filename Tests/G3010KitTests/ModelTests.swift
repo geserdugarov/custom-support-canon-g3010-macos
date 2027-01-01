@@ -84,6 +84,18 @@ final class ModelTests: XCTestCase {
         XCTAssertNoThrow(try Paper.a4.region.wsd(on: Platen(width: 8017, height: 11443)))
         XCTAssertThrowsError(try Paper.a4.region.wsd(on: Platen(width: 8017, height: 11442)))
         XCTAssertThrowsError(try Paper.a4.region.wsd(on: Platen(width: 8016, height: 11443)))
+        // Three units at the end of the glass are 10 mils, up to 8503. At
+        // 150 dpi the ticket goes on to the end of that pixel, at 8507. What
+        // a shorter bed leaves out of those 4 mils is not taken from the
+        // selection, which lies on a bed of 8504 mils whole.
+        let edge = ScanRegion(x: 2548, width: 3, height: 3508)
+        for (width, kept) in [(8600, 14), (8504, 11), (8503, 10), (8502, 9)] {
+            XCTAssertEqual(
+                try edge.wsd(on: Platen(width: width, height: 11693), dpi: 150),
+                ScanRegion(x: 8493, width: kept, height: 11693, unitsPerInch: 1000), "\(width)")
+        }
+        // A bed that ends before the selection does still takes part of it.
+        XCTAssertThrowsError(try edge.wsd(on: Platen(width: 8501, height: 11693), dpi: 150))
     }
 
     func testPlatenMinimumAppliesToTheInputMediaAndNotTheSelection() throws {

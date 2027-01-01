@@ -362,6 +362,72 @@ final class AgentTests: XCTestCase {
         }
     }
 
+    func testNewAgentThatABootoutStoppedWithoutConfirmationIsStillTakenBack() throws {
+        var agent = agent()
+        try agent.install(bridge)
+        let original = try files.backupBinary()
+        try Data("other version".utf8).write(to: payload)
+        let replacement = Bridge(host: try PrinterHost("new.local"), uuid: UUID())
+        // The new agent does not get ready. launchctl stops it, and its next
+        // query fails once.
+        var failures = 1
+        agent.waitUntilReady = { _, _ in
+            self.unreadableAfterBootout = failures
+            throw Problem("timeout")
+        }
+        for running in [true, false] {
+            loaded = running
+            operations = []
+            XCTAssertThrowsError(try agent.install(replacement)) {
+                XCTAssertEqual($0 as? Problem, Problem("timeout"))
+            }
+            // Another query finds no agent, and the previous one is back.
+            XCTAssertEqual(
+                operations.suffix(running ? 6 : 4),
+                ["print", "bootout", "print", "print"] + (running ? ["print", "bootstrap"] : []))
+            XCTAssertEqual(loaded, running)
+            XCTAssertEqual(try files.configuration(), bridge)
+            XCTAssertEqual(try files.backupBinary(), original)
+        }
+        // While the query keeps failing, nothing tells whether the new agent
+        // is gone. Its files stay, and the error says so.
+        failures = .max
+        loaded = true
+        XCTAssertThrowsError(try agent.install(replacement)) {
+            XCTAssertTrue("\($0)".contains("Could not restore the previous agent"), "\($0)")
+        }
+        unreadableAfterBootout = 0
+        XCTAssertFalse(loaded)
+        XCTAssertEqual(try files.configuration(), replacement)
+        XCTAssertEqual(try files.backupBinary(), Data("other version".utf8))
+    }
+
+    func testFailedUpdateRestoresOnlyTheFilesItReplaced() throws {
+        let agent = agent()
+        try agent.install(bridge)
+        let original = try files.backupBinary()
+        try Data("other version".utf8).write(to: payload)
+        let replacement = Bridge(host: try PrinterHost("new.local"), uuid: UUID())
+        let fm = FileManager.default
+        // The executable is replaced first. In a folder that takes no new
+        // file, neither of the two was replaced, or only the executable.
+        for folder in [files.support, files.agents] {
+            try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+            defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+            for running in [true, false] {
+                loaded = running
+                XCTAssertThrowsError(try agent.install(replacement), folder.path) {
+                    XCTAssertFalse("\($0)".contains("Could not restore"), "\($0)")
+                }
+                // The file that stayed is not written again, which would fail
+                // like the installation and leave the previous agent stopped.
+                XCTAssertEqual(loaded, running, folder.path)
+                XCTAssertEqual(try files.configuration(), bridge)
+                XCTAssertEqual(try files.backupBinary(), original)
+            }
+        }
+    }
+
     func testInterruptDuringStopOrRemovalIsHeldUntilTheAgentIsGone() throws {
         var agent = agent()
         try agent.install(bridge)

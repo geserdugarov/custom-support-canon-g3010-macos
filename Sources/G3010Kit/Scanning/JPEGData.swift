@@ -4,7 +4,9 @@ import Foundation
 /// end-of-image marker, and Image I/O fills the rows it lacks with gray. Only
 /// the Huffman codes of a scan tell how many blocks it holds, so follow them
 /// through every block of the frame. No pixel is decoded, and the bits of a
-/// coefficient are skipped. This reads the sequential frames that a scanner
+/// coefficient are skipped. A decoder also needs the quantization table of
+/// each component when its scan starts. Image I/O reads the strips of a TIFF
+/// that lacks one as black. This reads the sequential frames that a scanner
 /// writes as the page passes. Any other kind of frame is not accepted.
 extension RasterFile {
     static func jpeg(_ file: UnsafeRawBufferPointer) -> Bool {
@@ -23,10 +25,13 @@ enum JPEGContent: Equatable {
 
 /// Four Huffman tables for the first coefficient of a block and four for the
 /// others. Each has an entry for every 16 bits that can come next: the
-/// length of the code they start with and its value, or 0 for no code. The
-/// tables outlast the JPEG that defines them, as the strips of a TIFF need.
+/// length of the code they start with and its value, or 0 for no code. Of
+/// the four quantization tables only the numbers of those that are defined
+/// are kept, because no coefficient is read. The tables outlast the JPEG
+/// that defines them, as the strips of a TIFF need.
 struct JPEGCodes {
     private var entries = [UInt16](repeating: 0, count: 8 << 16)
+    private var quantized: Set<UInt8> = []
 
     /// Go through one JPEG, which has to end with the last byte of `file`.
     mutating func follow(_ file: UnsafeRawBufferPointer) -> JPEGContent? {
@@ -50,11 +55,14 @@ struct JPEGCodes {
                 frame = parsed
             case 0xC4:
                 guard let segment = data.segment(), define(segment) else { return nil }
+            case 0xDB:
+                guard let segment = data.segment(), quantize(segment) else { return nil }
             case 0xDD:
                 guard let segment = data.segment(), segment.count == 2 else { return nil }
                 interval = Int(segment[0]) << 8 | Int(segment[1])
             case 0xDA:
-                guard let segment = data.segment(), let scan = frame?.scan(segment) else { return nil }
+                guard let segment = data.segment(), let scan = frame?.scan(segment, quantized: quantized)
+                else { return nil }
                 let whole = entries.withUnsafeBufferPointer { codes in
                     codes.baseAddress.map { data.follow(scan, codes: $0, interval: interval) } ?? false
                 }
@@ -98,6 +106,19 @@ struct JPEGCodes {
             return true
         }
     }
+
+    /// Each table of a segment starts with its precision and number. Its 64
+    /// values follow, of one byte each or of two at the higher precision.
+    private mutating func quantize(_ segment: UnsafeBufferPointer<UInt8>) -> Bool {
+        var at = 0
+        while at < segment.count {
+            let (wide, number) = (Int(segment[at] >> 4), segment[at] & 15)
+            guard wide <= 1, number <= 3, segment.count - at >= 65 + 64 * wide else { return false }
+            quantized.insert(number)
+            at += 65 + 64 * wide
+        }
+        return true
+    }
 }
 
 /// The blocks of one scan: for each of its components the two tables and
@@ -117,6 +138,7 @@ private struct JPEGFrame {
         let id: UInt8
         let across: Int
         let down: Int
+        let table: UInt8
         var scanned = false
     }
     private let width: Int
@@ -132,7 +154,9 @@ private struct JPEGFrame {
         width = Int(segment[3]) << 8 | Int(segment[4])
         components = (0..<Int(segment[5])).map {
             let sampling = segment[7 + 3 * $0]
-            return Component(id: segment[6 + 3 * $0], across: Int(sampling >> 4), down: Int(sampling & 15))
+            return Component(
+                id: segment[6 + 3 * $0], across: Int(sampling >> 4), down: Int(sampling & 15),
+                table: segment[8 + 3 * $0])
         }
         guard width > 0, height > 0, (1...4).contains(components.count),
             components.allSatisfy({ (1...4).contains($0.across) && (1...4).contains($0.down) }),
@@ -147,7 +171,9 @@ private struct JPEGFrame {
 
     /// The number of components, then the identifier and the two tables of
     /// each one, and three bytes that a sequential scan leaves at 0, 63 and 0.
-    mutating func scan(_ segment: UnsafeBufferPointer<UInt8>) -> JPEGScan? {
+    /// The quantization table that the frame names for a component has to be
+    /// among the `quantized` ones by now. One that follows is too late.
+    mutating func scan(_ segment: UnsafeBufferPointer<UInt8>, quantized: Set<UInt8>) -> JPEGScan? {
         guard let count = segment.first.map(Int.init), segment.count == 4 + 2 * count,
             (1...components.count).contains(count),
             segment[1 + 2 * count] == 0, segment[2 + 2 * count] == 63, segment[3 + 2 * count] == 0
@@ -161,7 +187,8 @@ private struct JPEGFrame {
         for item in 0..<count {
             let tables = segment[2 + 2 * item]
             guard let index = components.firstIndex(where: { $0.id == segment[1 + 2 * item] }),
-                !components[index].scanned, tables >> 4 <= 3, tables & 15 <= 3
+                !components[index].scanned, quantized.contains(components[index].table),
+                tables >> 4 <= 3, tables & 15 <= 3
             else { return nil }
             components[index].scanned = true
             let component = components[index]

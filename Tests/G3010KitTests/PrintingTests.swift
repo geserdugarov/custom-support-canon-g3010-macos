@@ -437,6 +437,8 @@ final class PrintingTests: XCTestCase {
         XCTAssertEqual(
             scheduler.calls.map(\.path), ["/usr/sbin/lpadmin", "/usr/sbin/lpadmin", "/usr/bin/lp"])
         XCTAssertEqual(scheduler.calls[1].arguments.suffix(2), ["-d", "Lab_A"])
+        // One copy, whatever number the options saved for the queue name.
+        XCTAssertEqual(scheduler.calls[2].arguments.prefix(6), ["-h", CUPS.socket, "-d", "Lab_A", "-n", "1"])
         XCTAssertEqual(scheduler.calls[2].arguments.last, CUPS.testPage)
         scheduler = Scheduler()
         tools.inspect = { _ in nil }

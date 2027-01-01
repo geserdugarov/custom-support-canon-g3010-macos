@@ -662,16 +662,27 @@ final class OutputTests: XCTestCase {
         }
     }
 
-    /// Where the image data of a JPEG starts, after the header of its scan.
-    private func scanData(of jpeg: Data) throws -> Int {
+    /// The first segment with a marker in a JPEG, from that marker to the
+    /// end of the segment. The header of the scan is the last one looked at,
+    /// and the image data starts after it.
+    private func segment(_ marker: UInt8, of jpeg: Data) throws -> Range<Int> {
         let bytes = [UInt8](jpeg)
         var at = 2
         while at + 4 <= bytes.count, bytes[at] == 0xFF {
-            let length = Int(bytes[at + 2]) << 8 | Int(bytes[at + 3])
-            if bytes[at + 1] == 0xDA { return at + 2 + length }
-            at += 2 + length
+            let end = at + 2 + (Int(bytes[at + 2]) << 8 | Int(bytes[at + 3]))
+            if bytes[at + 1] == marker { return at..<end }
+            if bytes[at + 1] == 0xDA { break }
+            at = end
         }
-        throw Problem("The JPEG has no scan.")
+        throw Problem("The JPEG has no such segment.")
+    }
+
+    /// The JPEG without its segments of one kind.
+    private func removing(_ marker: UInt8, from jpeg: Data) throws -> Data {
+        var bytes = [UInt8](jpeg)
+        bytes.removeSubrange(try segment(marker, of: jpeg))
+        while let next = try? segment(marker, of: Data(bytes)) { bytes.removeSubrange(next) }
+        return Data(bytes)
     }
 
     func testJPEGThatEndsBeforeItsLastBlockIsRejectedForEveryOutput() throws {
@@ -679,7 +690,7 @@ final class OutputTests: XCTestCase {
         // rows, when the end-of-image marker follows it.
         let noise = try ScanFixtures.noise(width: 600, height: 600)
         let jpeg = try ScanFixtures.encoded(noise, as: .jpeg)
-        let start = try scanData(of: jpeg)
+        let start = try segment(0xDA, of: jpeg).upperBound
         XCTAssertGreaterThan(jpeg.count - start, 50_000)
         let end = Data([0xFF, 0xD9])
         try assertConversion(true, of: jpeg, 600, 600)
@@ -733,6 +744,35 @@ final class OutputTests: XCTestCase {
                 CGImageSourceCreateImageAtIndex($0, 0, nil)
             })
         try assertConversion(false, of: jpeg)
+    }
+
+    func testJPEGNeedsTheQuantizationTableOfEveryComponent() throws {
+        // The codes of a scan are followed without the quantization tables,
+        // which only a decoder needs. It has no pixels to give without them.
+        let noise = try ScanFixtures.noise(width: 300, height: 300)
+        for color in ScanColor.allCases {
+            let settings = try ScanFixtures.settings(300, 300, color: color, format: .png)
+            let jpeg = try ScanFixtures.encoded(ScanImage.convert(noise, settings: settings), as: .jpeg)
+            XCTAssertNoThrow(try ScanImage.convert(jpeg, settings: settings), "\(color)")
+            for marker in [0xDB, 0xC4] as [UInt8] {
+                let bare = try removing(marker, from: jpeg)
+                XCTAssertFalse(RasterFile.isWhole(bare, as: .jpeg), "\(color) without \(marker)")
+                XCTAssertThrowsError(try ScanImage.convert(bare, settings: settings), "\(color) \(marker)")
+            }
+            // The frame names a table for each component after its sampling
+            // factors. One of them names a table that no segment defines.
+            let frame = try segment(0xC0, of: jpeg)
+            for component in 0..<Int(jpeg[frame.lowerBound + 9]) {
+                var other = jpeg
+                other[frame.lowerBound + 12 + 3 * component] = 3
+                XCTAssertFalse(RasterFile.isWhole(other, as: .jpeg), "\(color) component \(component)")
+            }
+            // Tables that follow the scan come too late for it.
+            let tables = try segment(0xDB, of: jpeg)
+            var late = try removing(0xDB, from: jpeg)
+            late.insert(contentsOf: jpeg[tables], at: late.count - 2)
+            XCTAssertFalse(RasterFile.isWhole(late, as: .jpeg), "\(color) late tables")
+        }
     }
 
     func testPNGWithoutAllOfItsImageDataIsRejectedForEveryOutput() throws {
@@ -928,6 +968,14 @@ final class OutputTests: XCTestCase {
         XCTAssertGreaterThan(tables.count, 4)
         try assertConversion(
             false, of: ScanFixtures.tiff(tiff, tag: 347, count: tables.count - 1).file, 300, 900, "tables")
+        // Without the quantization tables among them every strip can still
+        // be followed to its end, and Image I/O decodes a black page.
+        for marker in [0xDB, 0xC4] as [UInt8] {
+            let fewer = try removing(marker, from: Data(tables.map { UInt8($0) }))
+            let bytes = Dictionary(uniqueKeysWithValues: fewer.enumerated().map { ($0, Int($1)) })
+            let file = try ScanFixtures.tiff(tiff, tag: 347, count: fewer.count, set: bytes).file
+            try assertConversion(false, of: file, 300, 900, "tables without \(marker)")
+        }
         // The rows have another width or length than the strips were made for.
         try assertConversion(false, of: ScanFixtures.tiff(tiff, tag: 256, set: [0: 299]).file, 299, 900)
         try assertConversion(

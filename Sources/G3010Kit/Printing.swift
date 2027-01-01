@@ -111,7 +111,9 @@ struct Printing {
             try step(admin(["-d", name]), before: "\(queue) is set up, but not as the default printer.")
         }
         if test {
-            let page = Self.local + ["-d", name] + options + [CUPS.testPage]
+            // Where its arguments leave an option out, lp takes what the user
+            // saved for the queue with lpoptions. That can be several copies.
+            let page = Self.local + ["-d", name, "-n", "1"] + options + [CUPS.testPage]
             try step(SystemCommand("/usr/bin/lp", page), before: "\(queue) is set up. No test page was sent.")
         }
     }

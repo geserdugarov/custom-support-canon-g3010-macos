@@ -67,7 +67,12 @@ struct AgentFiles {
         try exists(binary) ? Data(contentsOf: binary) : nil
     }
 
-    func install(_ bridge: Bridge, executable: Data) throws {
+    /// The two files of an agent. An installation that fails has replaced
+    /// both of them, only the first or neither.
+    enum Part: CaseIterable { case binary, plist }
+
+    /// `replaced` gets each file once the new one is in its place.
+    func install(_ bridge: Bridge, executable: Data, replaced: (Part) -> Void = { _ in }) throws {
         for folder in [agents, support] {
             if try !exists(folder, directory: true) {
                 try FileManager.default.createDirectory(
@@ -76,13 +81,23 @@ struct AgentFiles {
             }
         }
         try replace(binary, data: executable, mode: 0o700)
+        replaced(.binary)
         try replace(plist, data: encoded(bridge), mode: 0o600)
+        replaced(.plist)
     }
 
-    func restore(_ bridge: Bridge?, executable: Data?) throws {
-        if let executable { try replace(binary, data: executable, mode: 0o700) } else { try remove(binary) }
-        if let bridge { try replace(plist, data: encoded(bridge), mode: 0o600) } else { try remove(plist) }
+    /// Put back the given files, or remove those that were not there. A file
+    /// that an installation did not replace is as it was. Writing it again
+    /// changes nothing and can fail for the reason that the installation did.
+    func restore(_ bridge: Bridge?, executable: Data?, only parts: Set<Part> = Set(Part.allCases)) throws {
+        if parts.contains(.binary) { try put(executable, at: binary, mode: 0o700) }
+        if parts.contains(.plist) { try put(bridge.map(encoded), at: plist, mode: 0o600) }
         if executable == nil { rmdir(support.path) }  // Only succeeds on an empty directory.
+    }
+
+    /// A file with the given contents, or none where there are none.
+    private func put(_ data: Data?, at file: URL, mode: mode_t) throws {
+        if let data { try replace(file, data: data, mode: mode) } else { try remove(file) }
     }
 
     private func remove(_ file: URL) throws {
