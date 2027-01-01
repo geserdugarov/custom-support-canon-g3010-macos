@@ -98,6 +98,26 @@ final class OutputTests: XCTestCase {
         try assertOnlyHighlight(frame.convert(), size: edges.size)
     }
 
+    func testWholeMediaOnePixelShortOnOneAxisKeepsTheRequestedOrigin() throws {
+        // At 150 dpi this ticket's media is 102 pixels long. A reply one
+        // pixel short is also as long as a cropped page rounded up by one.
+        let region = ScanRegion(x: 5, y: 5, width: 200, height: 200)
+        let settings = try ScanSettings(dpi: 150, format: .png, region: region)
+        let ticket = try region.wsd(on: Platen(width: 8500, height: 11680))
+        for (width, height) in [(101, 102), (102, 101), (101, 150)] {
+            let edges = CGRect(x: 3, y: 3, width: min(width, 102) - 3, height: min(height, 102) - 3)
+            let full = try ScanFixtures.sample(width: width, height: height, highlight: edges)
+            let frame = ScanImage(bytes: full, settings: settings, regionInMils: ticket)
+            try assertOnlyHighlight(frame.convert(), size: edges.size)
+        }
+        // Without an offset an exact axis says nothing about the other one.
+        let flush = ScanRegion(x: 0, y: 17, width: 666, height: 666)
+        let page = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let cropped = try ScanFixtures.sample(width: 100, height: 101, highlight: page)
+        let frame = ScanImage(bytes: cropped, settings: settings, regionInMils: flush)
+        try assertOnlyHighlight(frame.convert(), size: page.size)
+    }
+
     func testCropRejectsAmbiguousMarginsAndDisablesFullFrameJPEGPassThrough() throws {
         let settings = try ScanSettings(region: ScanRegion(x: 50, y: 10, width: 100, height: 80))
         XCTAssertThrowsError(try ScanImage.convert(ScanFixtures.sample(width: 120), settings: settings))

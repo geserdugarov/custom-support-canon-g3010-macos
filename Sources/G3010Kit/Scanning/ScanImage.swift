@@ -74,21 +74,31 @@ struct ScanImage {
         let r = regionInMils ?? settings.region
         let scale = regionInMils == nil ? 300 : 1000
         func pixels(_ units: Int) -> Int { (units * settings.dpi + scale / 2) / scale }
-        func bounds(_ extent: Int, offset: Int, length: Int) throws -> Range<Int> {
+        /// The pixels to keep on one axis when the reply holds the whole input
+        /// `media` and when it is an already cropped `page`, where each fits.
+        func bounds(
+            _ extent: Int, offset: Int, length: Int
+        ) -> (media: Range<Int>?, page: Range<Int>?, whole: Bool) {
             let origin = pixels(offset)
             let end = max(origin + 1, pixels(offset + length))
-            // Exact input-media dimensions take precedence over the one-pixel
-            // rounding allowance for a scanner that already cropped the page.
-            if extent == end { return origin..<end }
             // A scanner that crops sizes the page from the region length.
             // The difference of two rounded edges can be a pixel off.
             let size = max(1, pixels(length))
-            if extent <= size + 1 { return 0..<min(size, extent) }
-            guard origin < extent, extent >= end - 1 else { throw invalid }
-            return origin..<min(end, extent)
+            let media = origin < extent && extent >= end - 1 ? origin..<min(end, extent) : nil
+            let page = extent <= size + 1 ? 0..<min(size, extent) : nil
+            // Exact input-media dimensions take precedence over the one-pixel
+            // rounding allowance for a scanner that already cropped the page.
+            // Without an offset they are the dimensions of that page too.
+            return (media, page, media != nil && (page == nil || origin > 0 && extent == end))
         }
-        let x = try bounds(image.width, offset: r.x, length: r.width)
-        let y = try bounds(image.height, offset: r.y, length: r.height)
+        let width = bounds(image.width, offset: r.x, length: r.width)
+        let height = bounds(image.height, offset: r.y, length: r.height)
+        // Whole media a pixel short is as long as a cropped page rounded up
+        // when the offset is a few pixels. The other axis tells them apart.
+        let whole = width.whole || height.whole
+        guard let x = whole ? width.media ?? width.page : width.page ?? width.media,
+            let y = whole ? height.media ?? height.page : height.page ?? height.media
+        else { throw invalid }
         if x.count == image.width, y.count == image.height { return image }
         let rectangle = CGRect(x: x.lowerBound, y: y.lowerBound, width: x.count, height: y.count)
         guard let result = image.cropping(to: rectangle) else { throw invalid }
