@@ -16,6 +16,8 @@ struct ScanImage {
     var bedInMils: Platen? = nil
     /// The frame that the scanner announced for this job, if it named one.
     var reported: ScanFrame? = nil
+    /// The pixel size that the scanner announced for this job, if it did.
+    var announced: PixelSize? = nil
 
     static func convert(_ bytes: Data, settings: ScanSettings) throws -> Data {
         try ScanImage(bytes: bytes, settings: settings, regionInMils: nil).convert()
@@ -26,12 +28,15 @@ struct ScanImage {
         let invalid = Problem("The scanner returned an incomplete or unsupported image.")
         guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
             let sourceType = CGImageSourceGetType(source) as String?,
-            [UTType.jpeg, .tiff, .png].map(\.identifier).contains(sourceType),
-            // Image I/O can report a complete image even when the JPEG
-            // stream was cut off before its end-of-image marker.
-            sourceType != UTType.jpeg.identifier || bytes.suffix(2).elementsEqual([0xFF, 0xD9]),
+            let kind = [UTType.jpeg, .tiff, .png].first(where: { $0.identifier == sourceType }),
+            // Image I/O can report a complete image even when the file was
+            // cut off before its end, and decode the rest as black.
+            RasterFile.isWhole(bytes, as: kind),
             CGImageSourceGetCount(source) == 1, CGImageSourceGetStatus(source) == .statusComplete,
             let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+            // No pixel is turned here, so the stored rows have to be upright.
+            // Otherwise the page would depend on whether a format keeps the tag.
+            properties[kCGImagePropertyOrientation].map({ $0 as? Int == 1 }) ?? true,
             let width = properties[kCGImagePropertyPixelWidth] as? Int,
             let height = properties[kCGImagePropertyPixelHeight] as? Int,
             (1...5300).contains(width), (1...7200).contains(height),
@@ -40,6 +45,13 @@ struct ScanImage {
             image.width == width, image.height == height,
             CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
         else { throw invalid }
+        // A larger raster can still fit the bed, where its corner would pass
+        // for the page. The announced size is that of the whole reply.
+        if let announced, announced != PixelSize(width: width, height: height) {
+            throw Problem(
+                "The scanner returned \(width) × \(height) pixels after announcing "
+                    + "\(announced.width) × \(announced.height).")
+        }
 
         // A color scan needs its color channels. Nothing restores them.
         let space = image.colorSpace
@@ -53,7 +65,7 @@ struct ScanImage {
         if settings.format == .pdf { return try pdf(page) }
         // Avoid a second lossy pass when a complete JPEG already carries
         // the requested pixel density.
-        if settings.format == .jpeg, sourceType == UTType.jpeg.identifier, !gray,
+        if settings.format == .jpeg, kind == .jpeg, !gray,
             page.width == width, page.height == height,
             properties[kCGImagePropertyDPIWidth] as? Int == dpi,
             properties[kCGImagePropertyDPIHeight] as? Int == dpi

@@ -1,3 +1,4 @@
+import ImageIO
 import XCTest
 
 @testable import G3010Kit
@@ -77,6 +78,47 @@ final class ServiceTests: XCTestCase {
             try exact.wsd(on: Platen(width: 8500, height: 11680)),
             ScanRegion(x: 2, y: 5, width: 8498, height: 11675, unitsPerInch: 1000))
         XCTAssertThrowsError(try ESCL.settings(region(width: 5102)))
+    }
+
+    func testBedRoundedToWholePixelsAt150DpiIsClippedToItsEdge() throws {
+        // The 2551 unit bed is 1275.5 pixels wide at 150 dpi, and 1754 long.
+        func region(_ x: Int, _ width: Int, _ height: Int = 1754, dpi: Int = 150, units: String = "") throws
+            -> ScanRegion
+        {
+            try ESCL.settings(
+                ScanFixtures.ticket(
+                    """
+                    <scan:XResolution>\(dpi)</scan:XResolution>
+                    <pwg:ScanRegion>\(units)<pwg:XOffset>\(x)</pwg:XOffset>
+                    <pwg:Width>\(width)</pwg:Width><pwg:Height>\(height)</pwg:Height></pwg:ScanRegion>
+                    """)
+            ).region
+        }
+        let pixels = "<pwg:ContentRegionUnits>escl:Pixels</pwg:ContentRegionUnits>"
+        for units in ["", pixels] {
+            XCTAssertEqual(try region(0, 1276, units: units), Paper.full.region)
+            XCTAssertEqual(try region(0, 1275, units: units), ScanRegion(width: 2550, height: 3508))
+            // The last pixel is clipped wherever the selection starts.
+            XCTAssertEqual(try region(3, 1273, units: units), ScanRegion(x: 6, width: 2545, height: 3508))
+            XCTAssertEqual(try region(1275, 1, 1, units: units), ScanRegion(x: 2550, width: 1, height: 2))
+            // A whole pixel more is beyond the bed, on either axis.
+            XCTAssertThrowsError(try region(0, 1277, units: units))
+            XCTAssertThrowsError(try region(1, 1276, units: units))
+            XCTAssertThrowsError(try region(1276, 1, units: units))
+            XCTAssertThrowsError(try region(0, 1276, 1755, units: units))
+        }
+        // The bed is a whole number of pixels and of units everywhere else.
+        XCTAssertThrowsError(try region(0, 2552, 3508, dpi: 300))
+        XCTAssertThrowsError(try region(0, 5103, 7016, dpi: 600))
+        let units = "<pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>"
+        XCTAssertEqual(try region(0, 2551, 3508, units: units), Paper.full.region)
+        XCTAssertThrowsError(try region(0, 2552, 3508, units: units))
+        // The converter finds that bed 1276 pixels wide.
+        let settings = try ScanSettings(dpi: 150, format: .png, region: try region(0, 1276))
+        let page = try ScanImage.convert(ScanFixtures.sample(width: 1276, height: 1754), settings: settings)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(page as CFData, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        XCTAssertEqual([image.width, image.height], [1276, 1754])
     }
 
     func testInvalidTicketsNeverScan() throws {

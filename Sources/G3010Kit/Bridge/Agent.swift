@@ -3,15 +3,41 @@ import Foundation
 struct Agent {
     var files = AgentFiles()
     var executable = Bundle.main.executableURL
-    var launch: ([String], Bool) throws -> Bool = { args, quiet in
-        try SystemCommand("/bin/launchctl", args).invoke(quiet: quiet)
+    /// The exit status of launchctl, and nil when a signal ended it.
+    var launch: ([String], Bool) throws -> Int32? = { args, quiet in
+        try SystemCommand("/bin/launchctl", args).status(quiet: quiet)
     }
     var checkPort: () throws -> Void = { try LoopbackServer.checkAvailable() }
     var waitUntilReady: (UUID) throws -> Void = Agent.waitForBridge
+    var lock = ProcessLock("agent")
     private var domain: String { "gui/\(geteuid())" }
     private var target: String { "\(domain)/\(AgentFiles.label)" }
 
-    func loaded() throws -> Bool { try launch(["print", target], true) }
+    /// What `launchctl print` exits with when launchd holds no such domain
+    /// or no such service in it. `launchctl error` names both numbers.
+    static let absent: Set<Int32> = [112, 113]
+
+    /// Any other failure of the query says nothing about the agent, which
+    /// may be running. Nothing is changed on the strength of it.
+    func loaded() throws -> Bool {
+        let status = try launch(["print", target], true)
+        if status == 0 { return true }
+        guard let status else {
+            throw Problem("Cannot read the AirScan agent's state. A signal ended launchctl.")
+        }
+        guard Self.absent.contains(status) else {
+            throw Problem("Cannot read the AirScan agent's state. launchctl print returned \(status).")
+        }
+        return false
+    }
+
+    /// An installation keeps the previous files, to restore them if the new
+    /// agent does not start. Another change in between, from this or another
+    /// process of the user, would be undone with them.
+    private func exclusive(_ change: () throws -> Void) throws {
+        let busy = Problem("Another command is changing the AirScan agent. Try again when it is done.")
+        try lock.withLock(else: busy, change)
+    }
 
     static func responds(_ uuid: UUID, port: UInt16 = LoopbackServer.defaultPort) -> Bool {
         guard
@@ -36,7 +62,9 @@ struct Agent {
 
     private func unload() throws {
         guard try loaded() else { return }
-        guard try launch(["bootout", target], false) else { throw Problem("Cannot stop the AirScan agent.") }
+        guard try launch(["bootout", target], false) == 0 else {
+            throw Problem("Cannot stop the AirScan agent.")
+        }
         for _ in 0..<60 {
             if try !loaded() { return }
             Thread.sleep(forTimeInterval: 0.2)
@@ -45,7 +73,7 @@ struct Agent {
     }
 
     private func bootstrap() throws {
-        guard try launch(["bootstrap", domain, files.plist.path], false) else {
+        guard try launch(["bootstrap", domain, files.plist.path], false) == 0 else {
             throw Problem("Cannot start the AirScan agent in this login session.")
         }
     }
@@ -57,7 +85,9 @@ struct Agent {
         return bridge
     }
 
-    func install(_ bridge: Bridge) throws {
+    func install(_ bridge: Bridge) throws { try exclusive { try replace(with: bridge) } }
+
+    private func replace(with bridge: Bridge) throws {
         let previous = try files.configuration()
         let backup = try files.backupBinary()
         let running = try loaded()
@@ -91,7 +121,9 @@ struct Agent {
         }
     }
 
-    func start() throws {
+    func start() throws { try exclusive(launchInstalled) }
+
+    private func launchInstalled() throws {
         let bridge = try requireInstalled()
         let running = try loaded()
         if !running {
@@ -112,13 +144,17 @@ struct Agent {
     }
 
     func stop() throws {
-        _ = try requireInstalled()
-        try unload()
+        try exclusive {
+            _ = try requireInstalled()
+            try unload()
+        }
     }
 
     func uninstall() throws {
-        guard try files.configuration() != nil else { return }
-        try unload()
-        try files.restore(nil, executable: nil)
+        try exclusive {
+            guard try files.configuration() != nil else { return }
+            try unload()
+            try files.restore(nil, executable: nil)
+        }
     }
 }

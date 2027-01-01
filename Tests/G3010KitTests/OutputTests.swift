@@ -36,6 +36,45 @@ extension ScanFixtures {
     }
 
     static var square: ScanSettings { get throws { try settings(600, 600) } }
+
+    /// The same pixels in another file type, with the given image properties.
+    static func encoded(_ sample: Data, as type: UTType, _ properties: [CFString: Any] = [:]) throws -> Data {
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(sample as CFData, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let output = NSMutableData()
+        let target = try XCTUnwrap(
+            CGImageDestinationCreateWithData(output, type.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(target, image, properties as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(target))
+        return output as Data
+    }
+
+    /// An uncompressed TIFF as a scanner writes it: the directory, then the rows.
+    static func tiff(width: Int, height: Int, littleEndian: Bool) -> Data {
+        func bytes(_ value: Int, _ count: Int) -> [UInt8] {
+            let big = (0..<count).map { UInt8(value >> (8 * (count - 1 - $0)) & 0xFF) }
+            return littleEndian ? big.reversed() : big
+        }
+        let rows = [UInt8](repeating: 128, count: 3 * width * height)
+        // Twelve entries end at byte 158. The longer values and the rows follow.
+        let (bits, density, strip) = (158, 164, 180)
+        // Tag, type (3 short, 4 long, 5 rational), count, and the value or where it is.
+        let entries = [
+            (256, 3, 1, width), (257, 3, 1, height), (258, 3, 3, bits), (259, 3, 1, 1), (262, 3, 1, 2),
+            (273, 4, 1, strip), (277, 3, 1, 3), (278, 3, 1, height), (279, 4, 1, rows.count),
+            (282, 5, 1, density), (283, 5, 1, density + 8), (296, 3, 1, 2),
+        ]
+        var file = [UInt8](repeating: littleEndian ? 0x49 : 0x4D, count: 2) + bytes(42, 2) + bytes(8, 4)
+        file += bytes(entries.count, 2)
+        for (tag, type, count, value) in entries {
+            file += bytes(tag, 2) + bytes(type, 2) + bytes(count, 4)
+            file += type == 3 && count == 1 ? bytes(value, 2) + [0, 0] : bytes(value, 4)
+        }
+        file += bytes(0, 4) + [8, 8, 8].flatMap { bytes($0, 2) }
+        file += [300, 1, 300, 1].flatMap { bytes($0, 4) }
+        XCTAssertEqual(file.count, strip)
+        return Data(file + rows)
+    }
 }
 
 final class OutputTests: XCTestCase {
@@ -339,6 +378,100 @@ final class OutputTests: XCTestCase {
             XCTAssertThrowsError(try ScanImage.convert(jpeg.prefix(jpeg.count / 2), settings: target))
             XCTAssertThrowsError(try ScanImage.convert(jpeg.dropLast(), settings: target))
         }
+    }
+
+    func testTruncatedOrDamagedPNGIsRejectedForEveryOutput() throws {
+        // Image I/O reads a PNG that was cut short as complete, with black rows.
+        let png = try ScanFixtures.sample(width: 300, height: 300)
+        var hole = png
+        hole.removeSubrange((png.count / 2)..<(png.count / 2 + 100))
+        var flipped = png
+        flipped[png.count / 2] ^= 1
+        // The last twelve bytes are the closing IEND chunk.
+        let damaged = [
+            png.dropLast(), png.dropLast(4), png.dropLast(12), png.dropLast(100), png.prefix(png.count / 2),
+            png.prefix(8), hole, flipped, png + [0],
+        ]
+        for format in ScanFormat.allCases {
+            let target = try ScanFixtures.settings(300, 300, format: format)
+            XCTAssertNoThrow(try ScanImage.convert(png, settings: target))
+            for (index, bytes) in damaged.enumerated() {
+                XCTAssertThrowsError(try ScanImage.convert(bytes, settings: target), "\(format) \(index)")
+            }
+        }
+        // A slice of a larger buffer is read from its own first byte.
+        let slice = (Data([1, 2, 3]) + png).dropFirst(3)
+        XCTAssertNoThrow(try ScanImage.convert(slice, settings: ScanFixtures.settings(300, 300)))
+    }
+
+    func testTruncatedTIFFIsRejectedForEveryOutput() throws {
+        // Rows that lie beyond the end of the file are decoded as they come.
+        for littleEndian in [true, false] {
+            let tiff = ScanFixtures.tiff(width: 300, height: 300, littleEndian: littleEndian)
+            for format in ScanFormat.allCases {
+                let target = try ScanFixtures.settings(300, 300, format: format)
+                XCTAssertNoThrow(try ScanImage.convert(tiff, settings: target), "\(format)")
+                // The last row, most rows, the longer values and the directory.
+                for count in [tiff.count - 1, tiff.count - 100, tiff.count / 2, 180, 170, 100, 8] {
+                    XCTAssertThrowsError(
+                        try ScanImage.convert(tiff.prefix(count), settings: target), "\(format) \(count)")
+                }
+            }
+        }
+        // Image I/O writes the directory and a color profile after the rows.
+        let trailing = try ScanFixtures.encoded(ScanFixtures.sample(width: 300, height: 300), as: .tiff)
+        let target = try ScanFixtures.settings(300, 300, format: .png)
+        XCTAssertNoThrow(try ScanImage.convert(trailing, settings: target))
+        for count in [trailing.count - 1, trailing.count - 4000, trailing.count / 2] {
+            XCTAssertThrowsError(try ScanImage.convert(trailing.prefix(count), settings: target), "\(count)")
+        }
+    }
+
+    func testTurnedOrMirroredRasterIsRejectedForEveryOutput() throws {
+        let sample = try ScanFixtures.sample()
+        let density: [CFString: Any] = [kCGImagePropertyDPIWidth: 300, kCGImagePropertyDPIHeight: 300]
+        for type in [UTType.jpeg, .png, .tiff] {
+            for orientation in 1...8 {
+                let tagged = density.merging([kCGImagePropertyOrientation: orientation]) { $1 }
+                let reply = try ScanFixtures.encoded(sample, as: type, tagged)
+                for format in ScanFormat.allCases {
+                    let result = try? ScanImage.convert(
+                        reply, settings: ScanFixtures.settings(format: format))
+                    XCTAssertEqual(result != nil, orientation == 1, "\(type) \(orientation) \(format)")
+                    // An upright JPEG still passes through as it came.
+                    if type == .jpeg, format == .jpeg, orientation == 1 { XCTAssertEqual(result, reply) }
+                }
+            }
+        }
+    }
+
+    func testAnnouncedPixelSizeHasToMatchTheWholeReply() throws {
+        // A 600 dpi raster of a one inch square fits the bed at 300 dpi, where
+        // its top left quarter would pass for the page.
+        let region = ScanRegion(width: 300, height: 300)
+        let settings = try ScanSettings(format: .png, region: region)
+        let ticket = try region.wsd(on: Platen(width: 8500, height: 11680))
+        func frame(_ width: Int, _ height: Int, announced: PixelSize?) throws -> ScanImage {
+            let reply = try ScanFixtures.sample(width: width, height: height)
+            return ScanImage(bytes: reply, settings: settings, regionInMils: ticket, announced: announced)
+        }
+        let square = PixelSize(width: 300, height: 300)
+        XCTAssertNoThrow(try frame(300, 300, announced: square).convert())
+        for (width, height) in [(600, 600), (600, 300), (300, 600), (301, 300), (300, 299)] {
+            XCTAssertThrowsError(try frame(width, height, announced: square).convert()) {
+                XCTAssertTrue("\($0)".contains("after announcing 300 × 300"), "\($0)")
+            }
+        }
+        // The announced size is that of the reply, which can be the whole media.
+        let offset = ScanRegion(x: 40, y: 20, width: 80, height: 40)
+        let crop = try ScanSettings(format: .png, region: offset)
+        let media = ScanImage(
+            bytes: try ScanFixtures.sample(width: 120, height: 60), settings: crop,
+            regionInMils: try offset.wsd(on: Platen(width: 8500, height: 11680)),
+            announced: PixelSize(width: 120, height: 60))
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(media.convert() as CFData, nil))
+        let page = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        XCTAssertEqual([page.width, page.height], [80, 40])
     }
 
     func testPDFHasCorrectPhysicalDimensions() throws {

@@ -299,6 +299,49 @@ final class ScannerTests: XCTestCase {
         XCTAssertNil(try scanner.read(flush, cancel: Cancellation()).reported)
     }
 
+    func testAnnouncedImageSizeReachesTheConverter() throws {
+        func information(_ front: String) -> String {
+            "<ImageInformation><MediaFrontImageInfo>\(front)</MediaFrontImageInfo></ImageInformation>"
+        }
+        func size(_ width: String, _ height: String) -> String {
+            "<PixelsPerLine>\(width)</PixelsPerLine><NumberOfLines>\(height)</NumberOfLines>"
+        }
+        // A one inch square at 300 dpi, announced as 300 × 300 pixels.
+        let settings = try ScanSettings(region: ScanRegion(width: 300, height: 300))
+        let announced = information(size("300", " 300\n") + "<BytesPerLine>0</BytesPerLine>")
+        for (side, accepted) in [(300, true), (600, false)] {
+            device.calls = []
+            device.job = Fixture.job + announced
+            device.retrieve = {
+                let density = [kCGImagePropertyDPIWidth: side, kCGImagePropertyDPIHeight: side]
+                let sample = try Fixture.sample(width: side, height: side)
+                return Fixture.multipart(try Fixture.encoded(sample, as: .jpeg, density))
+            }
+            let image = try scanner.read(settings, cancel: Cancellation())
+            XCTAssertEqual(image.announced, PixelSize(width: 300, height: 300))
+            XCTAssertEqual(device.calls.last, "RetrieveImageRequest")
+            XCTAssertEqual((try? image.convert()) != nil, accepted, "\(side)")
+        }
+        // A reply without image information announces no size.
+        device.job = Fixture.job
+        XCTAssertNil(try scanner.read(settings, cancel: Cancellation()).announced)
+        // Information that names no usable size ends the job before retrieval.
+        for unusable in [
+            "<ImageInformation/>", information(""), information(size("300", "")),
+            information("<PixelsPerLine>300</PixelsPerLine>"), information(size("0", "300")),
+            information(size("300", "0")), information(size("-300", "300")), information(size("wide", "300")),
+            information(size("300", "300") + size("300", "300")), announced + announced,
+            information("<o:PixelsPerLine xmlns:o=\"urn:other\">300</o:PixelsPerLine>"),
+        ] {
+            device.calls = []
+            device.job = Fixture.job + unusable
+            XCTAssertThrowsError(try scanner.read(settings, cancel: Cancellation()), unusable)
+            XCTAssertEqual(
+                device.calls, ["GetScannerElementsRequest", "CreateScanJobRequest", "CancelJobRequest"],
+                unusable)
+        }
+    }
+
     func testInterruptedCreationCancelsExactlyOnce() {
         let cancellation = Cancellation()
         device.onCreate = { cancellation.cancel() }

@@ -45,13 +45,14 @@ struct WSScanner {
             let job = try WSJob(creation)
             try cancel.check()
             let reported = try ticket.validateFinalParameters(in: creation)
+            let announced = try PixelSize.announced(in: creation)
             let (response, multipart) = try send(.retrieve, job.retrieval, cancel: cancel)
             guard let multipart else { throw Problem("Missing WS-Scan image attachment.") }
             try cancel.check()
             let bytes = try multipart.resolve(response)
             return ScanImage(
                 bytes: bytes, settings: settings, regionInMils: ticket.regionInMils,
-                bedInMils: ticket.bed, reported: reported)
+                bedInMils: ticket.bed, reported: reported, announced: announced)
         } catch {
             // A separate, short request can still reach the scanner when
             // the user has already interrupted the retrieval connection.
@@ -83,16 +84,11 @@ struct WSScanner {
     }
 }
 
-/// Coordinate the CLI and the per-user Image Capture service. Leave the empty
-/// lock file in place so all processes lock the same inode.
+/// Coordinate the CLI and the per-user Image Capture service.
 struct ScannerLock {
-    var file = FileManager.default.temporaryDirectory.appendingPathComponent("g3010-flatbed.lock")
+    var file = ProcessLock("flatbed").file
 
     func withLock<T>(_ work: () throws -> T) throws -> T {
-        let fd = open(file.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { throw Problem("Cannot open the scanner lock.") }
-        defer { close(fd) }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw ScannerBusy() }
-        return try work()
+        try ProcessLock(file: file).withLock(else: ScannerBusy(), work)
     }
 }

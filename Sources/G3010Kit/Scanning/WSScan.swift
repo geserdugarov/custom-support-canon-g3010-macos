@@ -100,6 +100,23 @@ struct WSJob: Equatable {
     }
 }
 
+/// The exact size of the image that the scanner announced with a job.
+struct PixelSize: Equatable {
+    let width: Int
+    let height: Int
+
+    /// WS-Scan asks for the size of the front side in every creation response.
+    /// A reply without any image information announces no size to compare.
+    static func announced(in response: Element) throws -> PixelSize? {
+        guard let information = try response.optional("ImageInformation") else { return nil }
+        let front = try information.required("MediaFrontImageInfo")
+        let size = PixelSize(
+            width: try front.number("PixelsPerLine"), height: try front.number("NumberOfLines"))
+        guard size.width > 0, size.height > 0 else { throw Problem("Invalid WS-Scan image size.") }
+        return size
+    }
+}
+
 struct WSTicket {
     let xml: String
     let regionInMils: ScanRegion

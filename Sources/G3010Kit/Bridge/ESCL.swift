@@ -54,9 +54,19 @@ enum ESCL {
             guard number <= 10_000 else { throw invalid }
             return number * unit / scale
         }
+        // At 150 dpi the bed ends in the middle of a pixel. A client that
+        // rounds the bed to whole pixels, as the converter does, selects that
+        // pixel too. Clip its outer half. Any more is beyond the bed.
+        func length(_ name: String, from offset: Int, bed: Int) throws -> Int {
+            let size = try value(name)
+            let excess = offset + size - bed * unit / 300
+            return excess > 0 && 2 * excess * scale <= unit ? size - excess : size
+        }
+        let (x, y) = (try value("XOffset", fallback: 0), try value("YOffset", fallback: 0))
+        let bed = Paper.full.region
         return try ScanRegion(
-            x: value("XOffset", fallback: 0), y: value("YOffset", fallback: 0),
-            width: value("Width"), height: value("Height"), unitsPerInch: unit)
+            x: x, y: y, width: length("Width", from: x, bed: bed.width),
+            height: length("Height", from: y, bed: bed.height), unitsPerInch: unit)
     }
 
     static func capabilities(uuid: UUID) -> String {

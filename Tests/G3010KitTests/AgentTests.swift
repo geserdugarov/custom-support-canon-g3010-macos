@@ -10,6 +10,9 @@ final class AgentTests: XCTestCase {
     private var loaded = false
     private var bootstrapFailures = 0
     private var ready = true
+    /// What `launchctl print` exits with, where the state cannot be read.
+    private var queryStatus: Int32??
+    private var operations: [String] = []
 
     override func setUpWithError() throws {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
@@ -26,24 +29,27 @@ final class AgentTests: XCTestCase {
             files: files, executable: payload,
             launch: { args, quiet in
                 XCTAssertTrue(args[1].hasPrefix("gui/\(geteuid())"))
+                self.operations.append(args[0])
                 switch args[0] {
                 case "print":
                     XCTAssertTrue(quiet)
-                    return self.loaded
+                    if let status = self.queryStatus { return status }
+                    return self.loaded ? 0 : 113
                 case "bootstrap":
                     XCTAssertEqual(args.last, self.files.plist.path)
                     if self.bootstrapFailures > 0 {
                         self.bootstrapFailures -= 1
-                        return false
+                        return 5
                     }
                     self.loaded = true
                 case "bootout": self.loaded = false
                 default: XCTFail("Unexpected launchctl operation")
                 }
-                return true
+                return 0
             },
             checkPort: { XCTAssertFalse(self.loaded) },
-            waitUntilReady: { _ in if !self.ready { throw Problem("timeout") } })
+            waitUntilReady: { _ in if !self.ready { throw Problem("timeout") } },
+            lock: ProcessLock("agent", in: home))
     }
 
     func testAgentLifecycleOnlyRemovesItsOwnFiles() throws {
@@ -111,6 +117,64 @@ final class AgentTests: XCTestCase {
         try agent.stop()
         try agent.start()
         XCTAssertTrue(loaded)
+    }
+
+    func testUnreadableAgentStateChangesNothing() throws {
+        let agent = agent()
+        try agent.install(bridge)
+        let binary = try files.backupBinary()
+        try Data("other version".utf8).write(to: payload)
+        // A communication error, a usage error, and a signal that ended launchctl.
+        for status in [5, 64, 1, nil] as [Int32?] {
+            queryStatus = .some(status)
+            operations = []
+            let replacement = Bridge(host: try PrinterHost("new.local"), uuid: UUID())
+            for change in [{ try agent.install(replacement) }, agent.start, agent.stop, agent.uninstall] {
+                XCTAssertThrowsError(try change()) { XCTAssertTrue("\($0)".contains("state"), "\($0)") }
+            }
+            XCTAssertThrowsError(try agent.loaded())
+            // The agent that may be running keeps both of its files.
+            XCTAssertEqual(Set(operations), ["print"])
+            XCTAssertTrue(loaded)
+            XCTAssertEqual(try files.configuration(), bridge)
+            XCTAssertEqual(try files.backupBinary(), binary)
+        }
+        // launchd holds no such service, or no GUI domain for this user.
+        loaded = false
+        for status in [113, 112] as [Int32] {
+            queryStatus = .some(status)
+            XCTAssertFalse(try agent.loaded())
+        }
+        try agent.uninstall()
+        XCTAssertNil(try files.configuration())
+        XCTAssertFalse(operations.contains("bootout"))
+    }
+
+    func testOverlappingChangesAreRefusedWhileAnInstallationWaits() throws {
+        var first = agent()
+        let second = agent()
+        let replacement = Bridge(host: try PrinterHost("new.local"), uuid: UUID())
+        var refused = 0
+        // The first installation times out after another one was started.
+        first.waitUntilReady = { _ in
+            for change in [{ try second.install(replacement) }, second.start, second.stop, second.uninstall] {
+                XCTAssertThrowsError(try change()) {
+                    XCTAssertTrue("\($0)".contains("Another command"), "\($0)")
+                    refused += 1
+                }
+            }
+            XCTAssertEqual(try self.files.configuration(), self.bridge)
+            throw Problem("timeout")
+        }
+        XCTAssertThrowsError(try first.install(bridge)) { XCTAssertEqual($0 as? Problem, Problem("timeout")) }
+        XCTAssertEqual(refused, 4)
+        XCTAssertNil(try files.configuration())
+        XCTAssertFalse(loaded)
+        // The second one has the agent to itself afterwards, and keeps it.
+        try second.install(replacement)
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(try files.configuration(), replacement)
+        XCTAssertEqual(try files.backupBinary(), Data("first version".utf8))
     }
 
     func testFailedFirstInstallLeavesNoAgent() throws {

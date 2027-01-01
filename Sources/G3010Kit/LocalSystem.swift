@@ -70,9 +70,9 @@ struct SystemCommand: Equatable {
     }
 
     /// The tool runs in its own process group, out of reach of an interrupt
-    /// from the terminal. Pass on the one that `cancel` has recorded.
-    @discardableResult
-    func invoke(quiet: Bool = false, cancel: Cancellation? = nil) throws -> Bool {
+    /// from the terminal. Pass on the one that `cancel` has recorded. The
+    /// result is the tool's exit status, and nil when a signal ended it.
+    func status(quiet: Bool = false, cancel: Cancellation? = nil) throws -> Int32? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
@@ -86,12 +86,38 @@ struct SystemCommand: Equatable {
             Thread.sleep(forTimeInterval: 0.05)
         }
         process.waitUntilExit()
-        return process.terminationReason == .exit && process.terminationStatus == 0
+        return process.terminationReason == .exit ? process.terminationStatus : nil
+    }
+
+    @discardableResult
+    func invoke(quiet: Bool = false, cancel: Cancellation? = nil) throws -> Bool {
+        try status(quiet: quiet, cancel: cancel) == 0
     }
 
     func run(cancel: Cancellation? = nil) throws {
         guard try invoke(cancel: cancel) else {
             throw Problem("\(URL(fileURLWithPath: path).lastPathComponent) failed. Review the message above.")
         }
+    }
+}
+
+/// Let one process of the current user at a time work on a shared resource.
+/// Leave the empty lock file in place so all processes lock the same inode.
+struct ProcessLock {
+    let file: URL
+
+    init(file: URL) { self.file = file }
+
+    init(_ name: String, in folder: URL = FileManager.default.temporaryDirectory) {
+        file = folder.appendingPathComponent("g3010-\(name).lock")
+    }
+
+    /// The lock is never awaited. A holder can be waiting for the user.
+    func withLock<T>(else busy: @autoclosure () -> Error, _ work: () throws -> T) throws -> T {
+        let fd = open(file.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw Problem("Cannot open the lock file \(file.path).") }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw busy() }
+        return try work()
     }
 }

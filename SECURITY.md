@@ -12,7 +12,7 @@ The installer contains no scripts. Creating an unshared CUPS queue, changing the
 - LPD on TCP 515 and WS-Scan over HTTP on TCP 80 are unencrypted. The WS-Scan client resolves a private or link-local IPv4 address, refuses redirects and authentication challenges, uses an ephemeral session and bounds response sizes. An HTTP request can still expose document data to devices on its path.
 - The optional eSCL listener binds to `127.0.0.1:8090`. The app uses local-only DNS-SD publication. Requests with browser-origin headers or an unrelated Host are rejected. **Other local applications and users can still request scans.** The protocol provides no local account authentication. Stop or remove the service when you do not need it.
 - The app sends no telemetry. The CLI uses owner-only files and refuses to overwrite existing paths. Choose a local folder if your Desktop or Documents folder is synchronized to the cloud. A forced shutdown can leave a private `.g3010-*.partial` file beside the output.
-- The login service keeps no permanent document spool. A per-user temporary lock file is empty. CUPS can retain job history and spool files according to system policy.
+- The login service keeps no permanent document spool. The per-user temporary lock files for the flatbed, the agent and each queue name are empty. CUPS can retain job history and spool files according to system policy.
 
 ## Changes and removal
 

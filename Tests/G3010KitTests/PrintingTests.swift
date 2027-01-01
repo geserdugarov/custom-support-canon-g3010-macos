@@ -25,6 +25,15 @@ final class PrintingTests: XCTestCase {
     private let printer = Printer(host: try! PrinterHost("printer.local"))
     private var scheduler = Scheduler()
     private var stop = Cancellation()
+    private let locks = FileManager.default.temporaryDirectory.appendingPathComponent("Locks \(UUID())")
+
+    override func setUpWithError() throws {
+        try FileManager.default.createDirectory(at: locks, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try FileManager.default.removeItem(at: locks)
+    }
 
     private func mock() -> Printing {
         Printing(
@@ -48,10 +57,12 @@ final class PrintingTests: XCTestCase {
                     if let other = self.scheduler.replacement { self.scheduler.installed = other }
                 } else if tool == "cupsaccept" {
                     self.scheduler.update(accepting: true)
+                } else if tool == "lp", let jobs = self.scheduler.installed?.pendingJobs {
+                    self.scheduler.update(jobs: jobs + 1, accepting: true)
                 } else if step == "remove" {
                     self.scheduler.installed = nil
                 }
-            }, report: { _ in })
+            }, report: { _ in }, locks: locks)
     }
 
     private var steps: [String] {
@@ -167,6 +178,62 @@ final class PrintingTests: XCTestCase {
             accepting: false)
         try tools.uninstall(queue: queue, confirmed: true, dryRun: false)
         XCTAssertEqual(steps, ["cupsreject", "remove"])
+    }
+
+    func testSetupAndRemovalOfOneQueueExcludeEachOther() throws {
+        var tools = mock()
+        let other = mock()
+        let busy = Problem("Another setup or removal of Lab_A is running. Try again when it is done.")
+        func setUp(_ name: QueueName, dryRun: Bool = false) throws {
+            try other.install(printer, queue: name, setDefault: false, test: true, dryRun: dryRun)
+        }
+        try setUp(queue)
+        scheduler.update(jobs: 0, accepting: true)
+        scheduler.calls = []
+        // A second invocation sets the queue up again and prints its test page
+        // once this removal has found the queue closed and empty.
+        let execute = tools.execute
+        tools.execute = { command, cancel in
+            if command.arguments.contains("-x") {
+                XCTAssertThrowsError(try setUp(self.queue)) { XCTAssertEqual($0 as? Problem, busy) }
+                // CUPS holds one queue under both spellings of the name.
+                XCTAssertThrowsError(try setUp(QueueName("LAB_a"))) {
+                    XCTAssertTrue("\($0)".hasPrefix("Another setup or removal of LAB_a"), "\($0)")
+                }
+                XCTAssertThrowsError(
+                    try other.uninstall(queue: self.queue, confirmed: true, dryRun: false)
+                ) { XCTAssertEqual($0 as? Problem, busy) }
+                // Reading the queue waits for no one.
+                XCTAssertNoThrow(try setUp(self.queue, dryRun: true))
+                XCTAssertNoThrow(try other.uninstall(queue: self.queue, confirmed: true, dryRun: true))
+            }
+            try execute(command, cancel)
+        }
+        try tools.uninstall(queue: queue, confirmed: true, dryRun: false)
+        XCTAssertEqual(steps, ["cupsreject", "remove"])
+        XCTAssertNil(scheduler.installed)
+
+        // The removal of one queue does not hold up the setup of another.
+        try setUp(queue)
+        scheduler.update(jobs: 0, accepting: true)
+        scheduler.calls = []
+        tools.execute = { command, cancel in
+            if command.arguments.contains("-x") {
+                let installed = self.scheduler.installed
+                self.scheduler.installed = nil
+                XCTAssertNoThrow(try setUp(QueueName("Lab_B")))
+                self.scheduler.installed = installed
+            }
+            try execute(command, cancel)
+        }
+        try tools.uninstall(queue: queue, confirmed: true, dryRun: false)
+        XCTAssertEqual(steps, ["cupsreject", "lpadmin", "lp", "remove"])
+
+        // A failed or finished change releases the queue.
+        scheduler.failing = ["lpadmin"]
+        XCTAssertThrowsError(try setUp(queue)) { XCTAssertEqual($0 as? Problem, Problem("lpadmin failed")) }
+        scheduler.failing = []
+        XCTAssertNoThrow(try setUp(queue))
     }
 
     func testFailedInspectionLeavesAnUnconfirmedQueueClosed() throws {

@@ -6,6 +6,8 @@ struct Printing {
     /// An interrupt that the token records ends the command early.
     var execute: (SystemCommand, Cancellation?) throws -> Void = { try $0.run(cancel: $1) }
     var report: (String) -> Void = { print($0) }
+    /// The folder of the lock files, one for each queue name.
+    var locks = FileManager.default.temporaryDirectory
 
     private static let defaults = [
         "PageSize=A4", "CNIJMediaType=0", "CNIJPrintQuality=10", "CNIJGrayScale=0",
@@ -32,7 +34,26 @@ struct Printing {
         return current
     }
 
+    /// Setup and removal each inspect a queue and then change it. Another one
+    /// in between, from this or another process of the user, would undo what
+    /// the first has checked. A dry run only reads the queue.
+    private func exclusive(_ queue: QueueName, unless dryRun: Bool, _ work: () throws -> Void) throws {
+        if dryRun { return try work() }
+        // CUPS compares queue names without regard to case.
+        let lock = ProcessLock("queue-" + queue.description.lowercased(), in: locks)
+        let busy = Problem("Another setup or removal of \(queue) is running. Try again when it is done.")
+        try lock.withLock(else: busy, work)
+    }
+
     func install(_ printer: Printer, queue: QueueName, setDefault: Bool, test: Bool, dryRun: Bool) throws {
+        try exclusive(queue, unless: dryRun) {
+            try setUp(printer, queue: queue, setDefault: setDefault, test: test, dryRun: dryRun)
+        }
+    }
+
+    private func setUp(_ printer: Printer, queue: QueueName, setDefault: Bool, test: Bool, dryRun: Bool)
+        throws
+    {
         let name = queue.description
         let options = Self.defaults.flatMap { ["-o", $0] }
         let configure = admin(
@@ -81,6 +102,12 @@ struct Printing {
     func uninstall(
         queue: QueueName, confirmed: Bool, dryRun: Bool, cancel: Cancellation = Cancellation()
     ) throws {
+        try exclusive(queue, unless: dryRun) {
+            try remove(queue, confirmed: confirmed, dryRun: dryRun, cancel: cancel)
+        }
+    }
+
+    private func remove(_ queue: QueueName, confirmed: Bool, dryRun: Bool, cancel: Cancellation) throws {
         guard let current = try check(queue) else {
             report("\(queue) is already absent.")
             return
