@@ -20,6 +20,10 @@ struct ScanImage {
     /// area that it reported can be that. Its pixel grid can move the near
     /// edges of the media a pixel from the origin of the bed.
     var mediaInMils: ScanRegion? = nil
+    /// The selection that the scanner announced for this job, where the
+    /// area that it reported can be that. Its pixel grid can move the near
+    /// edges of the selection a pixel from where the ticket has them.
+    var selectionInMils: ScanRegion? = nil
     /// The pixel size that the scanner announced for this job, if it did.
     var announced: PixelSize? = nil
 
@@ -71,9 +75,14 @@ struct ScanImage {
         guard settings.color == .gray || colored else {
             throw Problem("The scanner returned an image without color for a color scan.")
         }
-        // The density that the raster states for itself, where it does.
+        // The density that the raster states for itself, where it does. A
+        // resolution can come without a unit, as a TIFF and the Exif data of
+        // a JPEG allow. It is then the shape of a pixel, and no density.
+        // Image I/O reports its numbers as dots per inch all the same.
+        let named = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        let unitless = named?[kCGImagePropertyTIFFResolutionUnit] as? Int == 1
         let stated = [kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight].compactMap {
-            (properties[$0] as? NSNumber)?.doubleValue
+            unitless ? nil : (properties[$0] as? NSNumber)?.doubleValue
         }
         let page = try samples(
             of: selection(in: image, density: stated), reordered: held == .differences)
@@ -82,10 +91,7 @@ struct ScanImage {
         // Avoid a second lossy pass when a complete JPEG already carries
         // the requested pixel density. It is the page as it was decoded,
         // neither cropped nor drawn again.
-        if settings.format == .jpeg, kind == .jpeg, page === image,
-            properties[kCGImagePropertyDPIWidth] as? Int == dpi,
-            properties[kCGImagePropertyDPIHeight] as? Int == dpi
-        {
+        if settings.format == .jpeg, kind == .jpeg, page === image, stated == [Double(dpi), Double(dpi)] {
             return bytes
         }
         let output = NSMutableData()
@@ -126,25 +132,43 @@ struct ScanImage {
         /// The pixels to keep on one axis when the reply holds the whole input
         /// `media` and when it is an already cropped `page`, where each fits.
         /// `asked` is the length of the selection before it was clipped.
-        /// The media that the scanner reported begins `start` units from the
-        /// origin of the bed, and the first pixel of its image lies there.
-        /// The edges of the selection are that many pixels nearer in it. A
-        /// selection that begins before the media begins with its image.
+        /// The scanner's pixel grid can move the near edge of the area that
+        /// it reports, and the first pixel of its image lies at that edge:
+        /// `start` units from the origin of the bed for the media, and
+        /// where `cropped` starts for a page. Without a report the media
+        /// starts at the origin, and a page with the selection. The
+        /// selection lies as many pixels into the image as it begins after
+        /// that pixel. A selection that begins before the image begins
+        /// with it.
         func bounds(
-            _ extent: Int, offset: Int, length: Int, asked: Int, bed: Int, start: Int
+            _ extent: Int, offset: Int, length: Int, asked: Int, bed: Int, start: Int,
+            cropped: (start: Int, length: Int)?
         ) -> (media: Range<Int>?, page: Range<Int>?, exact: Bool) {
-            let skipped = pixels(start)
-            let origin = max(0, pixels(offset) - skipped)
-            let end = max(origin + 1, pixels(offset + length) - skipped)
-            // A scanner that crops sizes the page from the region length.
-            // The difference of two rounded edges can be a pixel off.
-            let size = max(1, pixels(length))
             // A reply that is shorter than the unscanned strip allows has
             // lost part of the page. The strip is allowed once, for the
             // length that was asked for. What clipping took counts as lost.
             func least(of kept: Int) -> Int {
                 ScanRegion.least(of: requested(asked), kept: kept, unitsPerInch: settings.dpi)
             }
+            /// The pixels of the image that are those of `span`, which
+            /// counts from the origin of the bed, where the image begins
+            /// `skipped` pixels from there. The image can begin after the
+            /// span and end before it. Both take pixels of the selection,
+            /// and together no more than the strip allows for the whole
+            /// span. So a selection that is too short to lose a pixel is
+            /// there from its first one to its last.
+            func held(_ span: Range<Int>, after skipped: Int) -> Range<Int>? {
+                let lower = max(0, span.lowerBound - skipped)
+                let upper = min(span.upperBound - skipped, extent)
+                return upper - lower >= least(of: span.count) ? lower..<upper : nil
+            }
+            let first = pixels(offset)
+            let skipped = pixels(start)
+            let origin = first - skipped
+            let end = max(first + 1, pixels(offset + length)) - skipped
+            // A scanner that crops sizes the page from the region length.
+            // The difference of two rounded edges can be a pixel off.
+            let size = max(1, pixels(length))
             // Without a margin a short reply starts at the same pixel either
             // way. Behind a margin the media can be a pixel short, which its
             // rounded edge explains. That pixel is one of the page, so the
@@ -152,23 +176,26 @@ struct ScanImage {
             // length as one that the scanner cropped. No media is longer
             // than the bed at this resolution, whose far edge rounds to a
             // pixel. A longer reply has another resolution.
-            let fits =
-                extent >= origin + least(of: end - origin) && (origin == 0 || extent >= end - 1)
-                && extent <= pixels(bed) + 1 - skipped
-            let media = fits ? origin..<min(end, extent) : nil
-            let page = (least(of: size)...(size + 1)).contains(extent) ? 0..<min(size, extent) : nil
+            let fits = (origin <= 0 || extent >= end - 1) && extent <= pixels(bed) + 1 - skipped
+            let media = fits ? held(first..<(end + skipped), after: skipped) : nil
+            // A page is as long as the scanner said that it is, or as the
+            // ticket asked, and can round up by a pixel.
+            let longest = max(size, pixels(cropped?.length ?? length)) + 1
+            let begun = pixels(cropped?.start ?? offset)
+            let page = extent <= longest ? held(first..<(first + size), after: begun) : nil
             // The media length is evidence of whole media only where a cropped
             // page has another length, even if the offset rounds to no pixels.
             return (media, page, extent == end && end != size)
         }
-        // The reported media is measured like the ticket, which it answers.
+        // The reported areas are measured like the ticket, which they answer.
         let media = regionInMils == nil ? nil : mediaInMils
+        let cropped = regionInMils == nil ? nil : selectionInMils
         let width = bounds(
             image.width, offset: r.x, length: r.width, asked: asked.width, bed: bed.width,
-            start: media?.x ?? 0)
+            start: media?.x ?? 0, cropped: cropped.map { ($0.x, $0.width) })
         let height = bounds(
             image.height, offset: r.y, length: r.height, asked: asked.height, bed: bed.height,
-            start: media?.y ?? 0)
+            start: media?.y ?? 0, cropped: cropped.map { ($0.y, $0.height) })
         // The reply is one kind of frame, so a reading has to fit both axes.
         // A scanner that announced its frame has settled which one it is.
         var frame: (x: Range<Int>, y: Range<Int>)?

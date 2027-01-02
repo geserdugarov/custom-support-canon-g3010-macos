@@ -77,15 +77,16 @@ enum ScanFixtures {
 
     /// A page with its image. The SOAP part has the Content-ID `control`
     /// and the image has `page`, and the package names `start`. The
-    /// `preamble` comes before the first delimiter, and `padding` after the
-    /// boundary of each one.
+    /// envelope refers to the image as `reference`, in a URI of `scheme`.
+    /// The `preamble` comes before the first delimiter, and `padding` after
+    /// the boundary of each one.
     static func multipart(
-        _ image: Data, reference: String = "page%40device", control: String? = "<control>",
-        start: String? = "<control>", page: String? = "<page@device>", encoding: String? = nil,
-        preamble: String = "", padding: String = ""
+        _ image: Data, reference: String = "page%40device", scheme: String = "cid",
+        control: String? = "<control>", start: String? = "<control>", page: String? = "<page@device>",
+        encoding: String? = nil, preamble: String = "", padding: String = ""
     ) -> HTTPReply {
         let include = """
-            <ScanData><x:Include xmlns:x="http://www.w3.org/2004/08/xop/include" href="cid:\(reference)"/></ScanData>
+            <ScanData><x:Include xmlns:x="http://www.w3.org/2004/08/xop/include" href="\(scheme):\(reference)"/></ScanData>
             """
         var data = Data(preamble.utf8) + part(control, Self.control(encoding), padding: padding)
         data += reply(.retrieve, include).data

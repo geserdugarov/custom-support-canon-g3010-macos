@@ -623,6 +623,7 @@ final class ScannerTests: XCTestCase {
             let image = try scanner.read(settings, cancel: Cancellation())
             XCTAssertEqual(image.reported, .media, reported)
             XCTAssertEqual(image.mediaInMils, media, reported)
+            XCTAssertNil(image.selectionInMils, reported)
             let source = try XCTUnwrap(CGImageSourceCreateWithData(image.convert() as CFData, nil))
             let page = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
             XCTAssertEqual([page.width, page.height], [600, 900], reported)
@@ -653,6 +654,60 @@ final class ScannerTests: XCTestCase {
         let both = try scanner.read(flush, cancel: Cancellation())
         XCTAssertNil(both.reported)
         XCTAssertEqual(both.mediaInMils, mils(3, 3, 334, 334))
+        XCTAssertEqual(both.selectionInMils, mils(3, 3, 334, 334))
+    }
+
+    func testReportedOriginOfTheSelectionReachesTheConverter() throws {
+        // One inch from the left: 1000, 500, 2000 and 3000 mils in the
+        // ticket, which are 600 × 900 pixels at 300 dpi.
+        let settings = try ScanSettings(
+            format: .png, region: ScanRegion(x: 300, y: 150, width: 600, height: 900))
+        func region(_ x: Int, _ y: Int, _ width: Int, _ height: Int) -> String {
+            """
+            <ScanRegion>
+            <ScanRegionXOffset>\(x)</ScanRegionXOffset><ScanRegionYOffset>\(y)</ScanRegionYOffset>
+            <ScanRegionWidth>\(width)</ScanRegionWidth><ScanRegionHeight>\(height)</ScanRegionHeight>
+            </ScanRegion>
+            """
+        }
+        func mils(_ x: Int, _ y: Int, _ width: Int, _ height: Int) -> ScanRegion {
+            ScanRegion(x: x, y: y, width: width, height: height, unitsPerInch: 1000)
+        }
+        // The scanner moves the region to its own pixel grid, and its image
+        // starts where the region that it reports does. That is a pixel
+        // before the selection, or a pixel into it. The reply marks the
+        // pixels of the selection, and the page holds no other.
+        let cases: [(ScanRegion, width: Int, height: Int, page: CGRect)] = [
+            (mils(997, 497, 2003, 3003), 601, 901, CGRect(x: 1, y: 1, width: 600, height: 900)),
+            (mils(997, 500, 2003, 3000), 601, 900, CGRect(x: 1, y: 0, width: 600, height: 900)),
+            (mils(1003, 503, 1997, 2997), 599, 899, CGRect(x: 0, y: 0, width: 599, height: 899)),
+            (mils(1000, 500, 2000, 3000), 600, 900, CGRect(x: 0, y: 0, width: 600, height: 900)),
+        ]
+        for (area, width, height, marked) in cases {
+            let reported = region(area.x, area.y, area.width, area.height)
+            device.retrieve = {
+                Fixture.multipart(try Fixture.sample(width: width, height: height, highlight: marked))
+            }
+            assertRetrieval(true, of: settings, front: reported)
+            let image = try scanner.read(settings, cancel: Cancellation())
+            XCTAssertEqual(image.reported, .selection, reported)
+            XCTAssertEqual(image.selectionInMils, area, reported)
+            XCTAssertNil(image.mediaInMils, reported)
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(image.convert() as CFData, nil))
+            let page = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            let (columns, rows) = (Int(marked.width), Int(marked.height))
+            XCTAssertEqual([page.width, page.height], [columns, rows], reported)
+            let canvas = try XCTUnwrap(
+                CGContext(
+                    data: nil, width: columns, height: rows, bitsPerComponent: 8, bytesPerRow: 4 * columns,
+                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            canvas.draw(page, in: CGRect(x: 0, y: 0, width: columns, height: rows))
+            let pixels = try XCTUnwrap(canvas.data).assumingMemoryBound(to: UInt8.self)
+            XCTAssertTrue((0..<(columns * rows)).allSatisfy { pixels[4 * $0 + 1] > 240 }, reported)
+        }
+        // A scanner that reports no final parameters names no selection.
+        device.job = Fixture.job
+        XCTAssertNil(try scanner.read(settings, cancel: Cancellation()).selectionInMils)
     }
 
     func testAnnouncedImageSizeReachesTheConverter() throws {

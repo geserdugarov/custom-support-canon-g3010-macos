@@ -336,6 +336,68 @@ final class WSScanTests: XCTestCase {
             try WSOperation.retrieve.response(Fixture.multipart(binary, start: nil)).1?.resolve(page.0))
     }
 
+    func testPartWithMoreThanOneContentIDIsMalformed() throws {
+        // The image claims the name of the SOAP part and its own. Which one
+        // it goes by would depend on the order of the two fields.
+        let plain = Fixture.reply(.create, Fixture.job)
+        let binary = Data([255, 216, 255, 217])
+        let again = "\r\nContent-ID: "
+        let twice: [HTTPReply] = [
+            Fixture.multipart(binary, page: "<control>" + again + "<page@device>"),
+            Fixture.multipart(binary, page: "<page@device>" + again + "<control>"),
+            Fixture.multipart(binary, page: "<page@device>" + again + "<other>"),
+            // The same name twice is still two of them, in any spelling of
+            // the field and on any line of it.
+            Fixture.multipart(binary, page: "<page@device>" + again + "<page@device>"),
+            Fixture.multipart(binary, page: "<page@device>\r\ncontent-id: <page@device>"),
+            Fixture.multipart(binary, page: "<page@device>\r\nCONTENT-ID:\r\n <page@device>"),
+            // The SOAP part has one name as well, with and without `start`.
+            Fixture.multipart(binary, control: "<control>" + again + "<page@device>"),
+            Fixture.multipart(binary, control: "<other>" + again + "<control>"),
+            Fixture.multipart(binary, control: "<control>" + again + "<control>", start: nil),
+            Fixture.related(plain, id: "<control>" + again + "<control>"),
+            Fixture.related(plain, id: "<other>" + again + "<control>"),
+            Fixture.related(plain, start: nil, id: "<control>" + again + "<other>"),
+        ]
+        for (index, reply) in twice.enumerated() {
+            XCTAssertThrowsError(try MTOM(reply.data, type: reply.contentType), "\(index)") {
+                XCTAssertEqual($0 as? Problem, Problem("Malformed WS-Scan multipart response."))
+            }
+        }
+        // One name with other fields around it is the name of the part.
+        let described = "<page@device>\r\nContent-Description: Content-ID: <control>"
+        let page = try WSOperation.retrieve.response(Fixture.multipart(binary, page: described))
+        XCTAssertEqual(try page.1?.resolve(page.0), binary)
+    }
+
+    func testReferenceToTheImageNamesItsSchemeInEitherCase() throws {
+        // The scheme of a URI is the same in capitals. The identifier after
+        // it is not, and is spelled as the part spells it.
+        let binary = Data([255, 216, 255, 217])
+        for scheme in ["cid", "CID", "Cid", "cId"] {
+            let page = try WSOperation.retrieve.response(Fixture.multipart(binary, scheme: scheme))
+            XCTAssertEqual(try page.1?.resolve(page.0), binary, scheme)
+            let plain = try WSOperation.retrieve.response(
+                Fixture.multipart(binary, reference: "page@device", scheme: scheme))
+            XCTAssertEqual(try plain.1?.resolve(plain.0), binary, scheme)
+            let capitals = try WSOperation.retrieve.response(
+                Fixture.multipart(binary, reference: "PAGE%40DEVICE", scheme: scheme))
+            XCTAssertThrowsError(try capitals.1?.resolve(capitals.0), scheme) {
+                XCTAssertEqual($0 as? Problem, Problem("WS-Scan referenced a missing image."))
+            }
+        }
+        let named = try WSOperation.retrieve.response(
+            Fixture.multipart(binary, reference: "Page%40Device", scheme: "CID", page: "<Page@Device>"))
+        XCTAssertEqual(try named.1?.resolve(named.0), binary)
+        // Another scheme, or none, names no part of the package.
+        for scheme in ["mid", "http", "ci", "cidx", " cid", "urn:cid", ""] {
+            let other = try WSOperation.retrieve.response(Fixture.multipart(binary, scheme: scheme))
+            XCTAssertThrowsError(try other.1?.resolve(other.0), scheme) {
+                XCTAssertEqual($0 as? Problem, Problem("WS-Scan referenced a missing image."))
+            }
+        }
+    }
+
     func testFaultsAndUnexpectedReplies() throws {
         for status in [200, 500] {
             XCTAssertThrowsError(try WSOperation.create.response(Fixture.soap(Fixture.busy, status: status)))

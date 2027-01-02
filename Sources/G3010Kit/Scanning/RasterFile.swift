@@ -157,18 +157,24 @@ enum RasterFile {
 
     /// A TIFF directory names where its longer values and the strips or tiles
     /// of the image are. All of them have to lie within the file, and there
-    /// have to be as many as the image has. Rows that are not compressed have
-    /// a known size, which each strip or tile has to hold. A luminance with
-    /// two color differences can have fewer of those than pixels, and its
-    /// strips are smaller by that much. A strip or tile of
-    /// JPEG data is a JPEG of its own and is followed like one, through every
-    /// block of its rows. Its samples have the eight bits that the directory
-    /// gives them, and the sampling factors that go with what the directory
-    /// says they stand for. No ticket asks for another compression, and
-    /// nothing here tells how many rows such data holds, so none is accepted.
-    /// The directory says what the samples of a pixel stand for: 0 and 1 are
-    /// gray, and the other values colors. Image I/O decodes no TIFF that
-    /// leaves that out.
+    /// have to be as many as the image has. A damaged directory can claim
+    /// millions of values for any tag, so none are read before their number
+    /// is one that the tag can have: one value, a depth for each sample, or
+    /// two sampling factors. The places of the strips or tiles stay in the
+    /// file, and only those of the image are read, which its size counts.
+    /// The sides of a tile are multiples of 16 pixels, so the largest image
+    /// has a known number of them. Image I/O reads no other tile. Rows that
+    /// are not compressed have a known size, which each strip or tile has to
+    /// hold. A luminance with two color differences can have fewer of those
+    /// than pixels, and its strips are smaller by that much. A strip or tile
+    /// of JPEG data is a JPEG of its own and is followed like one, through
+    /// every block of its rows. Its samples have the eight bits that the
+    /// directory gives them, and the sampling factors that go with what the
+    /// directory says they stand for. No ticket asks for another compression,
+    /// and nothing here tells how many rows such data holds, so none is
+    /// accepted. The directory says what the samples of a pixel stand for: 0
+    /// and 1 are gray, and the other values colors. Image I/O decodes no TIFF
+    /// that leaves that out.
     private static func tiff(_ file: UnsafeRawBufferPointer) -> Samples? {
         guard file.count >= 8, file[0] == file[1], file[0] == 0x49 || file[0] == 0x4D else { return nil }
         let order = file[0] == 0x49 ? [3, 2, 1, 0] : [0, 1, 2, 3]
@@ -193,6 +199,10 @@ enum RasterFile {
             strips.lengths, strips.rows, tiles.offsets, tiles.lengths, tiles.width, tiles.rows,
         ]
         var lists: [Int: [Int]] = [:]
+        // Where the directory keeps the places of the strips or tiles, how
+        // many it claims and the bytes of one.
+        let placed = [strips.offsets, strips.lengths, tiles.offsets, tiles.lengths]
+        var places: [Int: (start: Int, count: Int, size: Int)] = [:]
         // A JPEG without a frame, whose tables the strips or tiles share.
         let jpegTables = 347
         var tables: UnsafeRawBufferPointer?
@@ -213,13 +223,23 @@ enum RasterFile {
             }
             guard layout.contains(tag) else { continue }
             guard type == 3 || type == 4 else { return nil }
+            if placed.contains(tag) {
+                places[tag] = (start, values, size)
+                continue
+            }
+            // Every other tag holds one number, but for the depths of the
+            // samples, of which a pixel has sixteen at most, and the two
+            // sampling factors. A directory that gives a tag another number
+            // of values is damaged. Image I/O reads no image whose size,
+            // compression or layout comes twice.
+            let counts = tag == bits ? 1...16 : tag == subsampling ? 2...2 : 1...1
+            guard counts.contains(values) else { return nil }
             lists[tag] = (0..<values).compactMap { number(start + size * $0, bytes: size) }
         }
-        let tiled = lists[strips.offsets] == nil
-        guard let offsets = lists[tiled ? tiles.offsets : strips.offsets],
-            let lengths = lists[tiled ? tiles.lengths : strips.lengths],
-            !offsets.isEmpty, offsets.count == lengths.count,
-            zip(offsets, lengths).allSatisfy({ $0 <= file.count - $1 })
+        let tiled = places[strips.offsets] == nil
+        guard let offsets = places[tiled ? tiles.offsets : strips.offsets],
+            let lengths = places[tiled ? tiles.lengths : strips.lengths],
+            offsets.count > 0, offsets.count == lengths.count
         else { return nil }
 
         // The number of samples is checked before anything gets that size.
@@ -238,9 +258,20 @@ enum RasterFile {
         // are in a plane. Only the last strip is shorter. A tile is padded.
         let across = tiled ? lists[tiles.width]?.first ?? 0 : columns
         let down = tiled ? lists[tiles.rows]?.first ?? 0 : min(lists[strips.rows]?.first ?? lines, lines)
-        guard side.contains(across), side.contains(down) else { return nil }
+        guard side.contains(across), side.contains(down), !tiled || (across % 16 == 0 && down % 16 == 0)
+        else { return nil }
         let pieces = (tiled ? (columns + across - 1) / across : 1) * ((lines + down - 1) / down)
         guard lengths.count >= planes.count * pieces else { return nil }
+        /// Where one strip or tile of the image starts and how many bytes it
+        /// holds, as the directory has them, if those bytes lie within the
+        /// file. What a directory lists beyond the image is not read.
+        func place(_ index: Int) -> (offset: Int, length: Int)? {
+            guard let offset = number(offsets.start + offsets.size * index, bytes: offsets.size),
+                let length = number(lengths.start + lengths.size * index, bytes: lengths.size),
+                offset <= file.count - length
+            else { return nil }
+            return (offset, length)
+        }
         func rows(_ piece: Int) -> Int { tiled ? down : min(down, lines - piece * down) }
         let meaning = lists[photometric]?.first
         let whole: Bool
@@ -281,7 +312,8 @@ enum RasterFile {
                 // The bytes of one row of blocks in this plane.
                 let row = (across / block.across * (depth + extra) + 7) / 8
                 return (0..<pieces).allSatisfy { piece in
-                    lengths[plane * pieces + piece] >= (rows(piece) + block.down - 1) / block.down * row
+                    guard let held = place(plane * pieces + piece) else { return false }
+                    return held.length >= (rows(piece) + block.down - 1) / block.down * row
                 }
             }
         case 7:
@@ -302,7 +334,8 @@ enum RasterFile {
             var shared = JPEGCodes()
             if let tables, shared.follow(tables) != .tables { return nil }
             whole = (0..<pieces).allSatisfy { piece in
-                let data = file[offsets[piece]..<(offsets[piece] + lengths[piece])]
+                guard let held = place(piece) else { return false }
+                let data = file[held.offset..<(held.offset + held.length)]
                 // Tables that one JPEG defines for itself are not the next one's.
                 var codes = shared
                 guard

@@ -10,7 +10,7 @@ import Foundation
 /// part can go on in further lines that start with a space or a tab.
 /// The envelope is the part that the `start` parameter names. A package
 /// without that parameter has it as the first part, which then needs no
-/// Content-ID, because nothing refers to it.
+/// Content-ID, because nothing refers to it. No part has more than one.
 struct MTOM {
     let envelope: Data
     /// The attachment and its Content-ID, where the reply has one.
@@ -91,7 +91,11 @@ struct MTOM {
                 guard fields.count == 2 else { continue }
                 let value = fields[1].trimmingCharacters(in: .whitespaces)
                 switch fields[0].lowercased() {
-                case "content-id": id = Self.identifier(value)
+                case "content-id":
+                    // A part has one name. With two of them, the one that
+                    // it goes by would depend on the order of its fields.
+                    guard id == nil else { throw malformed }
+                    id = Self.identifier(value)
                 case "content-transfer-encoding":
                     // These three leave the bytes of a part as they are, and
                     // 7bit is what a part without the field has. Any other
@@ -128,11 +132,13 @@ struct MTOM {
         contentID = id
     }
 
-    /// Only the reply that returns a page needs the attachment.
+    /// Only the reply that returns a page needs the attachment. A URI names
+    /// its scheme in either case. The identifier after it is spelled as the
+    /// part spells it.
     func resolve(_ response: Element) throws -> Data {
         guard let image, let contentID else { throw Problem("Missing WS-Scan image attachment.") }
         let include = try response.required("ScanData").required("Include")
-        guard let href = include.attributes["href"], href.hasPrefix("cid:"),
+        guard let href = include.attributes["href"], href.prefix(4).lowercased() == "cid:",
             String(href.dropFirst(4)).removingPercentEncoding == contentID
         else {
             throw Problem("WS-Scan referenced a missing image.")

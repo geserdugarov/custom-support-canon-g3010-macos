@@ -405,6 +405,25 @@ extension ScanFixtures {
         }
         return (before, Data(bytes))
     }
+
+    /// A JPEG with the resolution of its Exif data left without a unit. That
+    /// segment holds a TIFF directory, whose tag 296 names the unit: 2 for
+    /// inches, and 1 for none. Nothing where the file has no such tag.
+    static func unitless(_ jpeg: Data) -> Data? {
+        let bytes = [UInt8](jpeg)
+        var at = 2
+        while at + 10 <= bytes.count, bytes[at] == 0xFF, bytes[at + 1] != 0xDA {
+            let end = at + 2 + (Int(bytes[at + 2]) << 8 | Int(bytes[at + 3]))
+            if bytes[at + 1] == 0xE1, bytes[(at + 4)..<(at + 10)].elementsEqual("Exif\0\0".utf8) {
+                guard let changed = try? tiff(Data(bytes[(at + 10)..<end]), tag: 296, set: [0: 1]),
+                    changed.values == [2]
+                else { return nil }
+                return Data(bytes[..<(at + 10)]) + changed.file + Data(bytes[end...])
+            }
+            at = end
+        }
+        return nil
+    }
 }
 
 final class OutputTests: XCTestCase {
@@ -752,6 +771,155 @@ final class OutputTests: XCTestCase {
             bytes: try ScanFixtures.sample(width: 599, height: 899, highlight: rest), settings: corner,
             regionInMils: first, mediaInMils: mils(3, 3, 1997, 2997))
         try assertOnlyHighlight(late.convert(), size: rest.size)
+    }
+
+    func testCroppedPageThatStartsAPixelFromTheSelectionIsCroppedFromThere() throws {
+        // One inch from the left at 300 dpi: 1000, 500, 2000 and 3000 mils
+        // in the ticket, which are 600 × 900 pixels of the bed.
+        let bed = Platen(width: 8500, height: 11680)
+        let region = ScanRegion(x: 300, y: 150, width: 600, height: 900)
+        let settings = try ScanSettings(format: .png, region: region)
+        let ticket = try region.wsd(on: bed)
+        XCTAssertEqual(ticket, ScanRegion(x: 1000, y: 500, width: 2000, height: 3000, unitsPerInch: 1000))
+        func mils(_ x: Int, _ y: Int, _ width: Int, _ height: Int) -> ScanRegion {
+            ScanRegion(x: x, y: y, width: width, height: height, unitsPerInch: 1000)
+        }
+        // The scanner's pixel grid moves the near edges of the region that
+        // it reports by 3 mils, which is one pixel. Its image starts there,
+        // and the page is the pixels of it that the selection asked for.
+        let cases: [(selection: ScanRegion?, width: Int, height: Int, kept: CGRect)] = [
+            // A pixel early, and as much longer: the first column and row
+            // are none of the selection, and the last ones are.
+            (mils(997, 497, 2003, 3003), 601, 901, CGRect(x: 1, y: 1, width: 600, height: 900)),
+            // Either axis alone.
+            (mils(997, 500, 2003, 3000), 601, 900, CGRect(x: 1, y: 0, width: 600, height: 900)),
+            (mils(1000, 497, 2000, 3003), 600, 901, CGRect(x: 0, y: 1, width: 600, height: 900)),
+            // A pixel early at the asked length ends a pixel early as well.
+            (mils(997, 497, 2000, 3000), 600, 900, CGRect(x: 1, y: 1, width: 599, height: 899)),
+            // A pixel late: the selection begins with the image, and has
+            // lost its first column and row.
+            (mils(1003, 503, 1997, 2997), 599, 899, CGRect(x: 0, y: 0, width: 599, height: 899)),
+            // At the asked length that image ends a pixel beyond the selection.
+            (mils(1003, 503, 2000, 3000), 600, 900, CGRect(x: 0, y: 0, width: 599, height: 899)),
+            // Less than half a pixel moves nothing.
+            (mils(1001, 501, 2000, 3000), 600, 900, CGRect(x: 0, y: 0, width: 600, height: 900)),
+            (mils(999, 499, 2001, 3001), 600, 900, CGRect(x: 0, y: 0, width: 600, height: 900)),
+            // A region where it was asked for, and one that was not reported,
+            // begin with the selection. A page can round up by a pixel.
+            (mils(1000, 500, 2000, 3000), 601, 901, CGRect(x: 0, y: 0, width: 600, height: 900)),
+            (nil, 601, 901, CGRect(x: 0, y: 0, width: 600, height: 900)),
+        ]
+        for (selection, width, height, kept) in cases {
+            let reply = try ScanFixtures.sample(width: width, height: height, highlight: kept)
+            for reported in [ScanFrame.selection, nil] {
+                let frame = ScanImage(
+                    bytes: reply, settings: settings, regionInMils: ticket, reported: reported,
+                    selectionInMils: selection)
+                try assertOnlyHighlight(frame.convert(), size: kept.size)
+            }
+        }
+        // The image is no longer than the region that the scanner reported,
+        // or the one that was asked for, and a pixel of rounding.
+        for (selection, width, accepted) in [
+            (mils(997, 500, 2003, 3000), 602, true), (mils(997, 500, 2003, 3000), 603, false),
+            (mils(1000, 500, 2000, 3000), 602, false), (mils(1003, 500, 1997, 3000), 601, true),
+            (mils(1003, 500, 1997, 3000), 602, false),
+        ] {
+            let frame = ScanImage(
+                bytes: try ScanFixtures.sample(width: width, height: 900), settings: settings,
+                regionInMils: ticket, reported: .selection, selectionInMils: selection)
+            XCTAssertEqual((try? frame.convert()) != nil, accepted, "\(selection.x) \(width)")
+        }
+
+        // Four pixels are too few to lose one. An image that starts a pixel
+        // into them has lost the first, whatever its length is, and one that
+        // starts a pixel before them needs that pixel more.
+        let narrow = ScanRegion(x: 300, y: 150, width: 4, height: 900)
+        let few = try ScanSettings(format: .png, region: narrow)
+        let columns = try narrow.wsd(on: bed)
+        XCTAssertEqual(columns, mils(1000, 500, 13, 3000))
+        let pages: [(selection: ScanRegion?, width: Int, first: Int?)] = [
+            (mils(1000, 500, 13, 3000), 4, 0), (nil, 4, 0), (nil, 3, nil),
+            (mils(1003, 500, 10, 3000), 3, nil), (mils(1003, 500, 13, 3000), 4, nil),
+            (mils(997, 500, 16, 3000), 5, 1), (mils(997, 500, 13, 3000), 4, nil),
+        ]
+        for (selection, width, first) in pages {
+            let kept = CGRect(x: first ?? 0, y: 0, width: 4, height: 900)
+            let reported: ScanFrame? = selection == nil ? nil : .selection
+            let frame = ScanImage(
+                bytes: try ScanFixtures.sample(width: width, height: 900, highlight: kept), settings: few,
+                regionInMils: columns, reported: reported, selectionInMils: selection)
+            let note = "\(selection?.x ?? 0) \(width)"
+            guard first != nil else {
+                XCTAssertThrowsError(try frame.convert(), note)
+                continue
+            }
+            XCTAssertNoThrow(try assertOnlyHighlight(frame.convert(), size: kept.size), note)
+        }
+    }
+
+    func testPixelsBeforeAReportedAreaCountAgainstTheUnscannedStrip() throws {
+        // Four pixels at the left edge of the bed: 13 mils in the ticket. An
+        // eighth of them is no pixel, so the selection can lose none. Media
+        // that starts 3 mils from the origin starts a pixel into it.
+        let bed = Platen(width: 8500, height: 11680)
+        func mils(_ x: Int, _ width: Int) -> ScanRegion {
+            ScanRegion(x: x, y: 0, width: width, height: 3000, unitsPerInch: 1000)
+        }
+        /// The size of the page that a reply of `width` pixels converts to.
+        /// A selection at the origin is its own media within a pixel, so the
+        /// scanner's area is either, or both where it named no frame.
+        func convert(_ region: ScanRegion, area: ScanRegion?, width: Int) throws -> [[Int]?] {
+            let settings = try ScanSettings(format: .png, region: region)
+            let ticket = try region.wsd(on: bed)
+            let reply = try ScanFixtures.sample(width: width, height: 900)
+            var frames: [(ScanFrame?, ScanRegion?, ScanRegion?)] = [(nil, nil, nil)]
+            if let area { frames = [(nil, area, area), (.media, area, nil), (.selection, nil, area)] }
+            return frames.map { reported, media, selection in
+                let frame = ScanImage(
+                    bytes: reply, settings: settings, regionInMils: ticket, bedInMils: bed,
+                    reported: reported, mediaInMils: media, selectionInMils: selection)
+                guard let page = try? frame.convert(),
+                    let source = CGImageSourceCreateWithData(page as CFData, nil),
+                    let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+                else { return nil }
+                return [image.width, image.height]
+            }
+        }
+        let four = ScanRegion(width: 4, height: 900)
+        XCTAssertEqual(try four.wsd(on: bed), mils(0, 13))
+        let narrow: [(area: ScanRegion?, width: Int, kept: Int?)] = [
+            (mils(0, 13), 4, 4), (nil, 4, 4), (nil, 3, nil), (mils(0, 10), 3, nil),
+            // A pixel late, the image has three of the four, however long it is.
+            (mils(3, 10), 3, nil), (mils(3, 13), 4, nil), (mils(3, 13), 5, nil),
+            // Less than half a pixel moves nothing.
+            (mils(1, 12), 4, 4),
+        ]
+        for (area, width, kept) in narrow {
+            for page in try convert(four, area: area, width: width) {
+                XCTAssertEqual(page, kept.map { [$0, 900] }, "\(area?.x ?? -1) \(width)")
+            }
+        }
+        // Eight pixels can lose one of them, at either end and not at both.
+        let eight = ScanRegion(width: 8, height: 900)
+        XCTAssertEqual(try eight.wsd(on: bed), mils(0, 27))
+        let wider: [(area: ScanRegion?, width: Int, kept: Int?)] = [
+            (mils(0, 27), 8, 8), (mils(0, 24), 7, 7), (mils(0, 20), 6, nil),
+            (mils(3, 24), 7, 7), (mils(3, 24), 8, 7), (mils(3, 20), 6, nil),
+        ]
+        for (area, width, kept) in wider {
+            for page in try convert(eight, area: area, width: width) {
+                XCTAssertEqual(page, kept.map { [$0, 900] }, "\(area?.x ?? -1) \(width)")
+            }
+        }
+        // A long selection still loses a quarter inch at most, of which the
+        // late start takes a pixel: 75 of 600 pixels in all.
+        let long = ScanRegion(width: 600, height: 900)
+        for (width, kept) in [(599, 599), (525, 525), (524, nil)] as [(Int, Int?)] {
+            for page in try convert(long, area: mils(3, 1997), width: width) {
+                XCTAssertEqual(page, kept.map { [$0, 900] }, "\(width)")
+            }
+        }
     }
 
     func testColorScanNeedsAnImageWithColorChannels() throws {
@@ -2179,6 +2347,124 @@ final class OutputTests: XCTestCase {
         }
     }
 
+    func testTagsOfATIFFDirectoryHoldAsManyValuesAsTheyStandFor() throws {
+        for littleEndian in [true, false] {
+            let plain = ScanFixtures.tiff(width: 32, height: 32, littleEndian: littleEndian) { entries in
+                entries.append((284, 3, [1]))
+            }
+            try assertConversion(true, of: plain, 32, 32)
+            // The size of the image, its compression, what its samples
+            // stand for, how many a pixel has, the rows of a strip and the
+            // layout are one number each. Image I/O reads no image whose
+            // directory gives one of them twice, or not at all.
+            for tag in [256, 257, 259, 262, 277, 278, 284] {
+                for count in [2, 0] {
+                    let file = ScanFixtures.tiff(width: 32, height: 32, littleEndian: littleEndian) {
+                        entries in
+                        entries.append((284, 3, [1]))
+                        entries = entries.map { entry in
+                            let values = Array(repeating: entry.values[0], count: count)
+                            return entry.tag == tag ? (tag, 3, values) : entry
+                        }
+                    }
+                    XCTAssertFalse(RasterFile.isWhole(file, as: .tiff), "\(tag) \(count)")
+                    try assertConversion(false, of: file, 32, 32, "\(tag) \(count)")
+                }
+            }
+            // So are the two sides of a tile.
+            let tiled = ScanFixtures.tiff(width: 32, height: 32, littleEndian: littleEndian, tile: 16)
+            try assertConversion(true, of: tiled, 32, 32)
+            for tag in [322, 323] {
+                let file = ScanFixtures.tiff(width: 32, height: 32, littleEndian: littleEndian, tile: 16) {
+                    entries in
+                    entries = entries.map { $0.tag == tag ? (tag, 3, [16, 16]) : $0 }
+                }
+                XCTAssertFalse(RasterFile.isWhole(file, as: .tiff), "\(tag)")
+            }
+            // A pixel has sixteen samples at most, and a depth for each.
+            // There are two sampling factors, whatever the samples stand for.
+            let counts: [(tag: Int, values: [Int], whole: Bool)] = [
+                (258, Array(repeating: 8, count: 17), false), (258, [], false), (258, [8, 8, 8, 8], false),
+                (530, [1, 1], true), (530, [2, 2], true), (530, [2], false), (530, [2, 2, 2], false),
+                (530, [], false),
+            ]
+            for (tag, values, whole) in counts {
+                let file = ScanFixtures.tiff(width: 32, height: 32, littleEndian: littleEndian) { entries in
+                    entries.removeAll { $0.tag == tag }
+                    entries.append((tag, 3, values))
+                }
+                XCTAssertEqual(RasterFile.isWhole(file, as: .tiff), whole, "\(tag) \(values)")
+            }
+
+            // A directory can claim as many values as the file has bytes for.
+            // The width is then the first of 768 numbers, which are the rows
+            // of the image. None of them is read to find that out.
+            var rows = [UInt8](repeating: 128, count: 3 * 32 * 32)
+            rows.replaceSubrange(0..<4, with: littleEndian ? [32, 0, 0, 0] : [0, 0, 0, 32])
+            let strip = try ScanFixtures.tiff(
+                ScanFixtures.tiff(width: 32, height: 32, littleEndian: littleEndian, data: [rows]), tag: 273
+            ).values[0]
+            let pointed = ScanFixtures.tiff(width: 32, height: 32, littleEndian: littleEndian, data: [rows]) {
+                entries in
+                entries = entries.map { $0.tag == 256 ? (256, 4, [strip]) : $0 }
+            }
+            XCTAssertEqual(try ScanFixtures.tiff(pointed, tag: 273).values, [strip])
+            let claimed = try ScanFixtures.tiff(pointed, tag: 256, count: 768)
+            XCTAssertEqual(claimed.values, [strip])
+            XCTAssertEqual(try ScanFixtures.tiff(claimed.file, tag: 256).values.prefix(2), [32, 0x8080_8080])
+            XCTAssertFalse(RasterFile.isWhole(claimed.file, as: .tiff))
+            try assertConversion(false, of: claimed.file, 32, 32)
+        }
+    }
+
+    func testOnlyTheStripsOrTilesOfTheImageAreReadFromATIFFDirectory() throws {
+        for littleEndian in [true, false] {
+            // One strip holds all 32 rows, and the directory lists another
+            // that no row needs. Image I/O reads the page from the first.
+            let rows = [UInt8](repeating: 128, count: 3 * 32 * 32)
+            let extra = ScanFixtures.tiff(
+                width: 32, height: 32, littleEndian: littleEndian, data: [rows, [7, 7, 7]])
+            XCTAssertEqual(try ScanFixtures.tiff(extra, tag: 279).values, [rows.count, 3])
+            try assertConversion(true, of: extra, 32, 32)
+            // The place of that other strip is not read, so it can be one
+            // that the file does not have.
+            let beyond = try ScanFixtures.tiff(extra, tag: 273, set: [1: 0x7FFF_FFFF]).file
+            try assertConversion(true, of: beyond, 32, 32)
+            let longer = try ScanFixtures.tiff(extra, tag: 279, set: [1: 0x7FFF_FFFF]).file
+            try assertConversion(true, of: longer, 32, 32)
+            // The strip of the image still has to lie within the file, and
+            // both lists have one entry for each strip.
+            for (tag, value) in [(273, 0x7FFF_FFFF), (279, rows.count + 4), (279, rows.count - 1)] {
+                let file = try ScanFixtures.tiff(extra, tag: tag, set: [0: value]).file
+                try assertConversion(false, of: file, 32, 32, "\(tag) \(value)")
+            }
+            let uneven = ScanFixtures.tiff(width: 32, height: 32, littleEndian: littleEndian, data: [rows]) {
+                entries in
+                entries = entries.map { $0.tag == 279 ? (279, 4, [rows.count, 3]) : $0 }
+            }
+            XCTAssertFalse(RasterFile.isWhole(uneven, as: .tiff))
+
+            // The sides of a tile are multiples of 16 pixels, which Image I/O
+            // reads and no others. The largest image has 450 of them each
+            // way, and a directory names no more places than that.
+            for (across, down, whole) in [
+                (16, 16, true), (32, 16, true), (16, 48, true), (128, 128, true), (100, 100, false),
+                (8, 8, false), (1, 1, false), (17, 17, false), (24, 16, false), (16, 24, false),
+                (16, 8, false), (40, 40, false),
+            ] {
+                let pieces = ((80 + across - 1) / across) * ((80 + down - 1) / down)
+                let data = Array(repeating: [UInt8](repeating: 128, count: 3 * across * down), count: pieces)
+                let file = ScanFixtures.tiff(
+                    width: 80, height: 80, littleEndian: littleEndian, tile: across, data: data
+                ) { entries in
+                    entries = entries.map { $0.tag == 323 ? (323, 3, [down]) : $0 }
+                }
+                XCTAssertEqual(RasterFile.isWhole(file, as: .tiff), whole, "\(across) × \(down)")
+                try assertConversion(whole, of: file, 80, 80, "\(across) × \(down)")
+            }
+        }
+    }
+
     func testJPEGStripsOfATIFFAreFollowedThroughTheirRows() throws {
         // Image I/O writes 900 rows as seven strips. Each is a JPEG of its
         // own rows, with the tables that all of them share in the directory.
@@ -2323,6 +2609,78 @@ final class OutputTests: XCTestCase {
                     try convert(301, as: type, density: (600, 600), announced: announced), [300, 300])
             }
         }
+    }
+
+    func testResolutionWithoutAUnitStatesNoDensity() throws {
+        // A one inch square at 300 dpi, in the whole media of 600 × 600
+        // pixels. A TIFF names the unit of its resolution: 2 for inches,
+        // which it also is without the tag, 3 for centimeters and 1 for
+        // none. Without a unit the two numbers are the shape of a pixel, and
+        // a square one has 1 and 1. Image I/O reports them as dots per inch.
+        let region = ScanRegion(width: 300, height: 300)
+        let settings = try ScanSettings(format: .png, region: region)
+        let ticket = try region.wsd(on: Platen(width: 8500, height: 11680))
+        func size(of page: Data) throws -> [Int] {
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(page as CFData, nil))
+            let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            return [image.width, image.height]
+        }
+        func convert(unit: Int?, _ x: Int, _ y: Int) throws -> [Int] {
+            let reply = ScanFixtures.tiff(width: 600, height: 600, littleEndian: true) { entries in
+                entries.removeAll { $0.tag == 296 }
+                entries = entries.map { entry in
+                    switch entry.tag {
+                    case 282: (282, 5, [x, 1])
+                    case 283: (283, 5, [y, 1])
+                    default: entry
+                    }
+                }
+                if let unit { entries.append((296, 3, [unit])) }
+            }
+            return try size(of: ScanImage(bytes: reply, settings: settings, regionInMils: ticket).convert())
+        }
+        for (x, y) in [(1, 1), (2, 1), (72, 72), (300, 300), (600, 600)] {
+            XCTAssertEqual(try convert(unit: 1, x, y), [300, 300], "\(x) : \(y)")
+        }
+        // In inches or centimeters the same numbers are a density, and any
+        // other than the requested one is that of another page.
+        let dense: [(Int?, Int, Int)] = [(2, 600, 600), (nil, 600, 600), (2, 1, 1), (3, 236, 236), (3, 1, 1)]
+        for (unit, x, y) in dense {
+            XCTAssertThrowsError(try convert(unit: unit, x, y), "\(unit ?? 0) \(x) : \(y)") {
+                XCTAssertTrue("\($0)".contains("dpi instead of the requested 300 dpi"), "\($0)")
+            }
+        }
+        for (unit, x, y) in [(2, 300, 300), (nil, 300, 300), (3, 118, 118)] as [(Int?, Int, Int)] {
+            XCTAssertEqual(try convert(unit: unit, x, y), [300, 300], "\(unit ?? 0) \(x) : \(y)")
+        }
+
+        // The Exif data of a JPEG names the unit in the same way. A JPEG
+        // that states the requested density passes through as it came. One
+        // whose numbers have no unit states none, and is encoded with it.
+        let target = try ScanSettings(format: .jpeg, region: region)
+        let density: [CFString: Any] = [kCGImagePropertyDPIWidth: 300, kCGImagePropertyDPIHeight: 300]
+        let jpeg = try ScanFixtures.encoded(ScanFixtures.sample(width: 300, height: 300), as: .jpeg, density)
+        XCTAssertEqual(try ScanImage.convert(jpeg, settings: target), jpeg)
+        let loose = try XCTUnwrap(ScanFixtures.unitless(jpeg), "Image I/O wrote no Exif resolution here.")
+        XCTAssertEqual(loose.count, jpeg.count)
+        let encoded = try ScanImage.convert(loose, settings: target)
+        XCTAssertNotEqual(encoded, loose)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(encoded as CFData, nil))
+        let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        XCTAssertEqual(properties[kCGImagePropertyDPIWidth] as? Int, 300)
+        XCTAssertEqual(properties[kCGImagePropertyDPIHeight] as? Int, 300)
+        let named = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        XCTAssertNotEqual(named?[kCGImagePropertyTIFFResolutionUnit] as? Int, 1)
+        // The whole media as a JPEG, with 600 and 600 for its resolution.
+        let doubled: [CFString: Any] = [kCGImagePropertyDPIWidth: 600, kCGImagePropertyDPIHeight: 600]
+        let media = try ScanFixtures.encoded(ScanFixtures.sample(width: 600, height: 600), as: .jpeg, doubled)
+        let inches = ScanImage(bytes: media, settings: settings, regionInMils: ticket)
+        XCTAssertThrowsError(try inches.convert()) {
+            XCTAssertTrue("\($0)".contains("600 dpi instead of the requested 300 dpi"), "\($0)")
+        }
+        let shaped = ScanImage(
+            bytes: try XCTUnwrap(ScanFixtures.unitless(media)), settings: settings, regionInMils: ticket)
+        XCTAssertEqual(try size(of: shaped.convert()), [300, 300])
     }
 
     func testTurnedOrMirroredRasterIsRejectedForEveryOutput() throws {
