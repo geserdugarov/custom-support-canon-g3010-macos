@@ -85,13 +85,26 @@ struct ScanImage {
         // with or without a unit. A reader that goes by the header or the
         // chunk takes the page for as large as that one says, so each
         // density that is stated there counts beside the reported one.
+        // Where the unit of a resolution is the centimeter, the value 3,
+        // Image I/O reports whole dots per inch: 300 for 118 dots per
+        // centimeter, which are 299.72, and 303 for 119.4, which are 303.28
+        // and more than a percent from 300. It keeps the two numbers as they
+        // came, so those are converted here in place of what it made of them.
         let named = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
-        let unitless = named?[kCGImagePropertyTIFFResolutionUnit] as? Int == 1
-        let reported =
+        let unit = named?[kCGImagePropertyTIFFResolutionUnit] as? Int
+        let unitless = unit == 1
+        let axes = [
+            (kCGImagePropertyDPIWidth, kCGImagePropertyTIFFXResolution),
+            (kCGImagePropertyDPIHeight, kCGImagePropertyTIFFYResolution),
+        ]
+        let reported: [Double] =
             unitless
             ? []
-            : [kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight].compactMap {
-                (properties[$0] as? NSNumber)?.doubleValue
+            : axes.compactMap { rounded, exact in
+                if unit == 3, let dots = (named?[exact] as? NSNumber)?.doubleValue, dots > 0 {
+                    return dots * 2.54
+                }
+                return (properties[rounded] as? NSNumber)?.doubleValue
             }
         let stated =
             reported + Self.density(ofHeader: properties[kCGImagePropertyJFIFDictionary] as? [CFString: Any])
@@ -106,8 +119,9 @@ struct ScanImage {
         // pass for another density with a reader that takes them for one,
         // so a JPEG that holds any is encoded again, whatever its header
         // states. So is one that states another density anywhere, which a
-        // reader of that place would go by.
-        if settings.format == .jpeg, kind == .jpeg, page === image, !unitless,
+        // reader of that place would go by, and one whose unit is not the
+        // inch, which is the unit when none is named and the value 2.
+        if settings.format == .jpeg, kind == .jpeg, page === image, (unit ?? 2) == 2,
             reported == [Double(dpi), Double(dpi)], stated.allSatisfy({ $0 == Double(dpi) })
         {
             return bytes
@@ -353,7 +367,12 @@ struct ScanOutput {
     /// That one is neither saved as the page nor removed. The staging file
     /// itself stays open as well. A save that fails empties it through that
     /// descriptor, wherever the file is and whether or not its name can
-    /// still be removed, and says where a file stays behind.
+    /// still be removed, and says where a file stays behind. Something else
+    /// can also write to the staging file while the scanner moves, under
+    /// its own name or under another. The page is written only to a file
+    /// that still has its name and is still empty, and a save that fails
+    /// takes out only what it wrote itself. A file that holds anything else
+    /// is neither emptied nor removed.
     func write(cancel: Cancellation = Cancellation(), _ scan: () throws -> Data) throws {
         let folder = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(
@@ -385,9 +404,27 @@ struct ScanOutput {
             return fstat(fd, &file) == 0 && fstatat(directory, partial, &entry, AT_SYMLINK_NOFOLLOW) == 0
                 && entry.st_dev == file.st_dev && entry.st_ino == file.st_ino
         }
+        /// The bytes that the staging file holds, where that can be told.
+        func size() -> off_t? {
+            var file = stat()
+            return fstat(fd, &file) == 0 ? file.st_size : nil
+        }
+        // Whether this save has begun to write the page to the staging file.
+        var written = false
         do {
             let bytes = try scan()
             guard !bytes.isEmpty else { throw Problem("Empty scan.") }
+            // The scanner took its time. The page goes to the staging file
+            // as it was left: under its name, and empty. What a file holds
+            // by now that has another name, or that something wrote to,
+            // would be written over, and the rest of it saved with the page.
+            guard staged() else {
+                throw Problem("Could not save \(url.path). Its staging file was moved or replaced.")
+            }
+            guard size() == 0 else {
+                throw Problem("Could not save \(url.path). Something else wrote to its staging file.")
+            }
+            written = true
             try handle.write(contentsOf: bytes)
             try handle.synchronize()
             // An interrupt during a slow write must still keep the file back.
@@ -404,12 +441,19 @@ struct ScanOutput {
             // A folder that gives up no name any more keeps the staging
             // file, and a file that was moved has a name that is not known
             // here. The page is taken out of either through the descriptor.
-            let emptied = ftruncate(fd, 0) == 0
+            // Only the page is. A file that this save has not written to
+            // holds nothing of it, and what something else put there is not
+            // this save's to take out or to remove.
+            let own = written || size() == 0
+            let kept =
+                !own
+                ? "The staging file, with data that is not the scan's,"
+                : !written || ftruncate(fd, 0) == 0 ? "An empty staging file" : "The scan"
             var reason = "its name leads elsewhere"
             // Another file under the name is not this one's to remove.
             if staged() {
-                if unlinkat(directory, partial, 0) == 0 { throw error }
-                reason = String(cString: strerror(errno))
+                if own, unlinkat(directory, partial, 0) == 0 { throw error }
+                reason = own ? String(cString: strerror(errno)) : "it is not removed with that data"
             }
             // A file without any name left is gone once it is closed.
             var file = stat()
@@ -419,8 +463,7 @@ struct ScanOutput {
                 fcntl(fd, F_GETPATH, &path) == 0
                 ? String(decoding: path.prefix { $0 != 0 }, as: UTF8.self)
                 : folder.appendingPathComponent(name).path
-            throw Problem(
-                "\(error) \(emptied ? "An empty staging file" : "The scan") stays at \(place) (\(reason)).")
+            throw Problem("\(error) \(kept) stays at \(place) (\(reason)).")
         }
     }
 }

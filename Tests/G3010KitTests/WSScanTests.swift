@@ -91,6 +91,27 @@ final class WSScanTests: XCTestCase {
         XCTAssertThrowsError(try job(""))
     }
 
+    func testJobTokensAreEscapedByScalar() throws {
+        // A mark that combines with the character before it makes one
+        // character of the two: an ampersand or an angle bracket with a
+        // stroke through it, or a return with an accent. A search of the
+        // text for the plain character does not find it there. A parser
+        // reads the scalars, and takes the ampersand for the start of a
+        // reference.
+        let marked = "abc&\u{338}xyz<\u{338}>\u{301}\r\u{301}&<>\r"
+        let escaped = "abc&amp;\u{338}xyz&lt;\u{338}&gt;\u{301}&#13;\u{301}&amp;&lt;&gt;&#13;"
+        XCTAssertEqual(Array(marked.xmlText.unicodeScalars), Array(escaped.unicodeScalars))
+        // The scanner sends the token with references for those scalars,
+        // and gets the same scalars back.
+        let sent = "abc&amp;&#x338;xyz&lt;&#x338;&gt;&#x301;&#13;&#x301;&amp;&lt;&gt;&#13;"
+        let body = "<JobId>17</JobId><JobToken>\(sent)</JobToken>"
+        let job = try WSJob(WSOperation.create.response(Fixture.reply(.create, body)).0)
+        let data = WSOperation.retrieve.envelope(to: Fixture.endpoint, body: job.retrieval)
+        let token = try XCTUnwrap(Element.parse(data)["Body"]?["RetrieveImageRequest"]?["JobToken"])
+        XCTAssertEqual(Array(token.content.unicodeScalars), Array(marked.unicodeScalars))
+        XCTAssertTrue(token.children.isEmpty)
+    }
+
     func testBinaryMultipartWithBoundaryLikeBytes() throws {
         let binary = Data([255, 216, 0, 0]) + Data("\r\n--Example42-not-a-boundary".utf8) + Data([255, 217])
         let result = try WSOperation.retrieve.response(Fixture.multipart(binary))

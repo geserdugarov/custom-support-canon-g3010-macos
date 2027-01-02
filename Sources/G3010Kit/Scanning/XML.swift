@@ -88,10 +88,22 @@ private final class TreeReader: NSObject, XMLParserDelegate {
 }
 
 extension String {
+    /// The text as the content of an element. Each scalar is looked at by
+    /// itself. A search of the string for a character goes by whole
+    /// characters, and a mark that combines with the one before it makes
+    /// another character of an ampersand or an angle bracket, which such a
+    /// search does not find. A parser still reads it as markup.
     var xmlText: String {
-        replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-            .replacingOccurrences(of: "\r", with: "&#13;")
+        var text = String.UnicodeScalarView()
+        for scalar in unicodeScalars {
+            switch scalar {
+            case "&": text.append(contentsOf: "&amp;".unicodeScalars)
+            case "<": text.append(contentsOf: "&lt;".unicodeScalars)
+            case ">": text.append(contentsOf: "&gt;".unicodeScalars)
+            case "\r": text.append(contentsOf: "&#13;".unicodeScalars)
+            default: text.append(scalar)
+            }
+        }
+        return String(text)
     }
 }

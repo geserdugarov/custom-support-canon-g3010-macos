@@ -40,7 +40,12 @@ enum RasterFile {
     /// follow each other with no other chunk in between. Image I/O reads the
     /// rows of an IDAT chunk that comes after another chunk as black. The
     /// header gives the color type: 0 for gray and 4 for gray with
-    /// transparency. The other types are colors, also those of a table.
+    /// transparency. The other types are colors, also those of a table. A
+    /// pHYs chunk states the density of the image, and so can the Exif data
+    /// of an eXIf chunk. Each is taken once, and ahead of the image data.
+    /// Image I/O reads neither of them after the image data, and only the
+    /// first of two. A reader that takes the other one goes by a density
+    /// that nothing here has seen, so a file that holds one is not accepted.
     private static func png(_ file: UnsafeRawBufferPointer) -> Samples? {
         let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
         guard file.prefix(8).elementsEqual(signature) else { return nil }
@@ -51,6 +56,9 @@ enum RasterFile {
         var rows: [UnsafeRawBufferPointer] = []
         // Whether a chunk of another type has followed the image data.
         var closed = false
+        // The kinds of chunk that state a density, and those that have come.
+        let density = ["pHYs", "eXIf"]
+        var stated: Set<String> = []
         while file.count - offset >= 12 {
             let length = Int(number(offset))
             guard length <= file.count - offset - 12 else { return nil }
@@ -73,6 +81,9 @@ enum RasterFile {
                 return samples
             } else {
                 closed = !rows.isEmpty
+                if let kind = density.first(where: { checked.prefix(4).elementsEqual($0.utf8) }) {
+                    guard !closed, stated.insert(kind).inserted else { return nil }
+                }
             }
             offset = end + 4
         }
@@ -175,9 +186,24 @@ enum RasterFile {
     /// compression, and nothing here tells how many rows such data holds, so
     /// none is accepted. The directory says what the samples of a pixel stand
     /// for: 0 and 1 are gray, and the other values colors. Image I/O decodes
-    /// no TIFF that leaves that out. The gray of 0 counts down from white,
-    /// which Image I/O follows only in rows that are not compressed. A strip
-    /// of JPEG data with that meaning is not accepted.
+    /// no TIFF that leaves that out. Each meaning has its number of samples:
+    /// one of gray or for a table of colors, three colors, or four inks. A
+    /// meaning that is not known here does not tell how many belong to it,
+    /// and is not accepted. The gray of 0 counts down from white, which
+    /// Image I/O follows only in rows that are not compressed, and only
+    /// where that gray is the one sample of a pixel. A strip of JPEG data
+    /// with that meaning is not accepted. A pixel can hold one sample more,
+    /// which the directory has to name as a transparency: the value 1 where
+    /// the colors are already multiplied by it, and 2 where they are not.
+    /// Image I/O takes a further sample for a transparency whatever the
+    /// directory says of it, also where it is named as data of no such
+    /// meaning, the value 0, or not named at all. The page then comes out
+    /// as blank paper wherever that sample is low. Of two further samples
+    /// it takes the first, and multiplies the colors by it where the
+    /// directory names both as other data. It does not read a transparency
+    /// that lies in a plane of its own, and beside one it reads a gray that
+    /// counts down from white as counting up from black. It calls each of
+    /// these pages complete, so none of them is accepted.
     private static func tiff(_ file: UnsafeRawBufferPointer) -> Samples? {
         guard file.count >= 8, file[0] == file[1], file[0] == 0x49 || file[0] == 0x4D else { return nil }
         let order = file[0] == 0x49 ? [3, 2, 1, 0] : [0, 1, 2, 3]
@@ -194,12 +220,16 @@ enum RasterFile {
         // What the samples of a pixel stand for, and how many samples of
         // luminance there are across and down for one of each color difference.
         let (photometric, subsampling) = (262, 530)
+        // What each sample stands for that a pixel holds besides its gray or
+        // its colors.
+        let further = 338
         // Where each strip or tile starts, how many bytes it holds and its size.
         let strips = (offsets: 273, lengths: 279, rows: 278)
         let tiles = (offsets: 324, lengths: 325, width: 322, rows: 323)
         let layout = [
-            width, height, bits, compression, samples, planar, photometric, subsampling, strips.offsets,
-            strips.lengths, strips.rows, tiles.offsets, tiles.lengths, tiles.width, tiles.rows,
+            width, height, bits, compression, samples, planar, photometric, subsampling, further,
+            strips.offsets, strips.lengths, strips.rows, tiles.offsets, tiles.lengths, tiles.width,
+            tiles.rows,
         ]
         var lists: [Int: [Int]] = [:]
         // Where the directory keeps the places of the strips or tiles, how
@@ -234,7 +264,8 @@ enum RasterFile {
             // samples, of which a pixel has sixteen at most, and the two
             // sampling factors. A directory that gives a tag another number
             // of values is damaged. Image I/O reads no image whose size,
-            // compression or layout comes twice.
+            // compression or layout comes twice. More than one further
+            // sample is not accepted, so no more than one is named either.
             let counts = tag == bits ? 1...16 : tag == subsampling ? 2...2 : 1...1
             guard counts.contains(values) else { return nil }
             lists[tag] = (0..<values).compactMap { number(start + size * $0, bytes: size) }
@@ -276,7 +307,20 @@ enum RasterFile {
             return (offset, length)
         }
         func rows(_ piece: Int) -> Int { tiled ? down : min(down, lines - piece * down) }
-        let meaning = lists[photometric]?.first
+        // The samples that are the gray or the colors of a pixel, for what
+        // the directory says they stand for: gray that counts down from
+        // white or up from black, red, green and blue, the colors of a
+        // table, four inks, a luminance with two color differences, and a
+        // lightness with two colors in three notations.
+        let colors = [0: 1, 1: 1, 2: 3, 3: 1, 5: 4, 6: 3, 8: 3, 9: 3, 10: 3]
+        guard let meaning = lists[photometric]?.first, let own = colors[meaning] else { return nil }
+        // Any other sample is one that the directory names, as a
+        // transparency. Image I/O reads that one only beside the samples of
+        // its pixel, and not beside a gray that counts down from white.
+        let named = lists[further] ?? []
+        guard channels - own == named.count, named.allSatisfy({ $0 == 1 || $0 == 2 }),
+            named.isEmpty || (planes.count == 1 && meaning != 0)
+        else { return nil }
         let whole: Bool
         let compressed = lists[compression]?.first ?? 1
         switch compressed {
@@ -333,7 +377,8 @@ enum RasterFile {
             // 0, is one that a JPEG cannot say of itself. Image I/O decodes
             // such a strip as it decodes any gray JPEG, counting up from
             // black, and the page comes out as its negative. Rows that are
-            // not compressed it reads as the directory says.
+            // not compressed it reads as the directory says, where that
+            // gray is all that a pixel holds.
             guard planes.count == 1, depths.allSatisfy({ $0 == 8 }), meaning != 6 || channels == 3,
                 meaning != 0
             else { return nil }
@@ -363,6 +408,6 @@ enum RasterFile {
         }
         guard whole else { return nil }
         if compressed == 1, meaning == 6 { return .differences }
-        return (meaning ?? 0) > 1 ? .color : .gray
+        return meaning > 1 ? .color : .gray
     }
 }
