@@ -102,6 +102,122 @@ final class WSScanTests: XCTestCase {
         XCTAssertThrowsError(try MTOM(complete.data, type: "multipart/related"))
     }
 
+    func testPreambleAndPaddedDelimitersAreNoPartOfAPackage() throws {
+        // A package can begin with text for readers that know no packages,
+        // and a transport can add spaces and tabs to the line of a delimiter.
+        // Neither is part of the reply. The image holds a line break and
+        // bytes of the padding at both of its ends, which stay its own.
+        let binary = Data([13, 10, 32, 255, 216, 0, 255, 217, 32, 9])
+        let plain = Fixture.reply(.create, Fixture.job)
+        let preambles = [
+            "", "This is a multi-part message in MIME format.\r\n", "\r\n", "one\r\n\r\ntwo\r\n",
+            // A boundary in a line that holds anything else is no delimiter.
+            "--Example42-not\r\n", "--Example42 and more\r\n", "the boundary is --Example42\r\n",
+            "\r\n--Example42--not\r\n", "--Example42\n\r\n",
+        ]
+        for preamble in preambles {
+            for padding in ["", " ", "\t", " \t  "] {
+                let note = "\(preamble.debugDescription) \(padding.debugDescription)"
+                let created = try WSOperation.create.response(
+                    Fixture.related(plain, preamble: preamble, padding: padding))
+                XCTAssertEqual(try WSJob(created.0).id, 17, note)
+                XCTAssertNil(created.1?.image, note)
+                let page = try WSOperation.retrieve.response(
+                    Fixture.multipart(binary, preamble: preamble, padding: padding))
+                XCTAssertEqual(try page.1?.resolve(page.0), binary, note)
+                // The package can end with its closing delimiter, and what
+                // follows that line is not read either.
+                let whole = Fixture.multipart(binary, preamble: preamble, padding: padding)
+                for data in [whole.data.dropLast(2), whole.data + Data("epilogue\r\n--Example42\r\n".utf8)] {
+                    let parts = try MTOM(data, type: whole.contentType)
+                    XCTAssertEqual(parts.image, binary, note)
+                }
+            }
+        }
+        // A fault is read behind a preamble like any other reply.
+        let busy = Fixture.related(
+            Fixture.soap(Fixture.busy, status: 500), preamble: "text\r\n", padding: " ")
+        XCTAssertThrowsError(try WSOperation.create.response(busy)) {
+            XCTAssertTrue($0 is ScannerBusy, "\($0)")
+        }
+
+        // The first delimiter starts a line, and only padding follows a
+        // boundary on it. Anything else leaves the package without one.
+        let malformed = Problem("Malformed WS-Scan multipart response.")
+        for preamble in ["text", "text\r", "text\n", " ", "--"] {
+            let reply = Fixture.related(plain, preamble: preamble)
+            XCTAssertThrowsError(try MTOM(reply.data, type: reply.contentType), preamble.debugDescription) {
+                XCTAssertEqual($0 as? Problem, malformed)
+            }
+        }
+        for padding in ["x", " x", "-", " --", "\r", "\n", "\u{0B}", "\u{A0}"] {
+            for reply in [
+                Fixture.related(plain, padding: padding), Fixture.multipart(binary, padding: padding),
+            ] {
+                XCTAssertThrowsError(try MTOM(reply.data, type: reply.contentType), padding.debugDescription)
+                {
+                    XCTAssertEqual($0 as? Problem, malformed)
+                }
+            }
+        }
+        // A preamble that closes the package leaves it without a part.
+        let closed = Fixture.related(plain, preamble: "--Example42--\r\n")
+        XCTAssertThrowsError(try MTOM(closed.data, type: closed.contentType))
+        // A closing delimiter with more in its line is none, so the image
+        // goes on behind it.
+        let longer = binary + Data("\r\n--Example42--not the end".utf8) + binary
+        let result = try WSOperation.retrieve.response(Fixture.multipart(longer, padding: " "))
+        XCTAssertEqual(try result.1?.resolve(result.0), longer)
+        // A padded delimiter within the image ends it like any other.
+        let cut = Fixture.multipart(binary + Data("\r\n--Example42 \r\n\r\nmore".utf8))
+        XCTAssertThrowsError(try MTOM(cut.data, type: cut.contentType))
+    }
+
+    func testFieldsOfAPartCanGoOnInTheNextLine() throws {
+        // A field can be folded: its value goes on in a line that starts
+        // with a space or a tab. The line break before that is not part of
+        // the value, so such a field says what it says in one line.
+        let plain = Fixture.reply(.create, Fixture.job)
+        let binary = Data([255, 216, 0, 255, 217])
+        for fold in ["\r\n ", "\r\n\t", "\r\n  \t ", " \r\n ", "\r\n \r\n "] {
+            let note = fold.debugDescription
+            for encoding in ["7bit", "8bit", "Binary"] {
+                let created = try WSOperation.create.response(
+                    Fixture.related(plain, encoding: fold + encoding))
+                XCTAssertEqual(try WSJob(created.0).id, 17, "\(note) \(encoding)")
+            }
+            // The name of a part is the same on the next line.
+            let named = Fixture.related(plain, id: fold + "<control>")
+            XCTAssertEqual(try WSJob(WSOperation.create.response(named).0).id, 17, note)
+            let page = try WSOperation.retrieve.response(
+                Fixture.multipart(
+                    binary, control: fold + "<control>", page: fold + "<page@device>", encoding: fold + "7bit"
+                ))
+            XCTAssertEqual(try page.1?.resolve(page.0), binary, note)
+            // A folded field still has to say something that can be read.
+            let malformed = Problem("Malformed WS-Scan multipart response.")
+            for reply in [
+                Fixture.related(plain, encoding: fold + "base64"), Fixture.related(plain, encoding: fold),
+                Fixture.related(plain, id: fold), Fixture.related(plain, id: fold + "<>"),
+                Fixture.related(plain, id: fold + "<other>"),
+                Fixture.multipart(binary, page: fold + "<page@device>", encoding: fold + "quoted-printable"),
+            ] {
+                XCTAssertThrowsError(try MTOM(reply.data, type: reply.contentType), note) {
+                    XCTAssertEqual($0 as? Problem, malformed)
+                }
+            }
+        }
+        // The next field starts its own line, and is none of the value.
+        let next = Fixture.related(plain, encoding: "\r\n 7bit\r\nContent-Description: base64")
+        XCTAssertEqual(try WSJob(WSOperation.create.response(next).0).id, 17)
+        // A line break alone does not go on with a field. The line after it
+        // is one of its own, and an empty line ends the fields.
+        let broken = Fixture.related(plain, encoding: "\r\n7bit")
+        XCTAssertThrowsError(try MTOM(broken.data, type: broken.contentType))
+        let ended = Fixture.related(plain, encoding: "\r\n\r\n 7bit")
+        XCTAssertThrowsError(try MTOM(ended.data, type: ended.contentType))
+    }
+
     func testPartsThatDeclareTheirBytesAsTheyAreNeedNoDecoding() throws {
         // 7bit, 8bit and binary all say that the bytes of a part are the
         // content itself. 7bit is also what a part without the field has.

@@ -101,8 +101,11 @@ extension ScanFixtures {
     /// component is at three quarters of its range. Its first block holds
     /// that level, and each block after it the same again, which is no
     /// difference. All of them use one set of tables, so the blocks can be
-    /// told apart by their number alone.
-    static func flatJPEG(width: Int, height: Int, sampling: [UInt8]) -> Data {
+    /// told apart by their number alone. `first` gives each component a
+    /// level of its own: a coefficient of six bits, from 32 through 63 or
+    /// from -63 through -32, which is twice that many steps above or below
+    /// the middle of the range.
+    static func flatJPEG(width: Int, height: Int, sampling: [UInt8], first: [Int]? = nil) -> Data {
         func segment(_ marker: UInt8, _ body: [UInt8]) -> [UInt8] {
             [0xFF, marker, UInt8((body.count + 2) >> 8), UInt8((body.count + 2) & 0xFF)] + body
         }
@@ -127,11 +130,18 @@ extension ScanFixtures {
             ((width + (alone ? 8 : 8 * across) - 1) / (alone ? 8 : 8 * across))
             * ((height + (alone ? 8 : 8 * down) - 1) / (alone ? 8 : 8 * down))
         var bits: [UInt8] = []
+        /// The six bits of a coefficient, which count down from 63 where
+        /// it is negative.
+        func value(_ level: Int) -> [UInt8] {
+            let bits = level < 0 ? level + 63 : level
+            return (0..<6).map { UInt8(bits >> (5 - $0) & 1) }
+        }
         for unit in 0..<units {
-            for factors in sampling {
+            for (index, factors) in sampling.enumerated() {
                 for block in 0..<(alone ? 1 : Int(factors >> 4) * Int(factors & 15)) {
-                    // The level 32, then the end of the block.
-                    bits += unit == 0 && block == 0 ? [1, 0, 1, 0, 0, 0, 0, 0, 0] : [0, 0]
+                    // The code for six bits and the level, which is 32
+                    // unless another is given, then the end of the block.
+                    bits += unit == 0 && block == 0 ? [1, 0] + value(first?[index] ?? 32) + [0] : [0, 0]
                 }
             }
         }
@@ -292,25 +302,27 @@ extension ScanFixtures {
     /// `rows` are the rows of each strip, which otherwise is the only one,
     /// and a `tile` is a square of that many pixels. `planes` gives each of
     /// the three samples strips of its own, with a sample for every pixel.
+    /// A `tone` is the luminance and the two differences of every pixel, in
+    /// a page of that one color.
     static func luminance(
         width: Int, height: Int, across: Int = 1, down: Int = 1, named: Bool = true, rows: Int? = nil,
-        tile: Int? = nil, planes: Bool = false
+        tile: Int? = nil, planes: Bool = false, tone: [UInt8]? = nil
     ) -> Data {
         /// The bytes of the pixels from a corner on, with one sample of
         /// the three for each pixel or all of them in blocks.
         func area(_ x: Int, _ y: Int, _ columns: Int, _ lines: Int, sample: Int? = nil) -> [UInt8] {
             if let sample {
                 return (0..<lines).flatMap { line in
-                    (0..<columns).map { sample == 0 ? level(x + $0, y + line) : 128 }
+                    (0..<columns).map { tone?[sample] ?? (sample == 0 ? level(x + $0, y + line) : 128) }
                 }
             }
             var bytes: [UInt8] = []
             for top in stride(from: 0, to: lines, by: down) {
                 for left in stride(from: 0, to: columns, by: across) {
                     for line in 0..<down {
-                        bytes += (0..<across).map { level(x + left + $0, y + top + line) }
+                        bytes += (0..<across).map { tone?[0] ?? level(x + left + $0, y + top + line) }
                     }
-                    bytes += [128, 128]
+                    bytes += [tone?[1] ?? 128, tone?[2] ?? 128]
                 }
             }
             return bytes
@@ -670,6 +682,76 @@ final class OutputTests: XCTestCase {
         XCTAssertNoThrow(try frame(200, .media).convert())
         XCTAssertThrowsError(try frame(100, .media).convert())
         XCTAssertNoThrow(try frame(100, .selection).convert())
+    }
+
+    func testWholeMediaThatStartsAPixelFromTheOriginIsCroppedFromThere() throws {
+        // One inch from the left at 300 dpi: the selection is the pixels
+        // from 300 to 900 of the bed, in 900 × 1050 pixels of input media.
+        let region = ScanRegion(x: 300, y: 150, width: 600, height: 900)
+        let settings = try ScanSettings(format: .png, region: region)
+        let ticket = try region.wsd(on: Platen(width: 8500, height: 11680))
+        XCTAssertEqual(ticket, ScanRegion(x: 1000, y: 500, width: 2000, height: 3000, unitsPerInch: 1000))
+        func mils(_ x: Int, _ y: Int, _ width: Int, _ height: Int) -> ScanRegion {
+            ScanRegion(x: x, y: y, width: width, height: height, unitsPerInch: 1000)
+        }
+        let size = CGSize(width: 600, height: 900)
+        // The scanner's pixel grid moves the near edges of the media that it
+        // reports by 3 mils, which is one pixel. Its image starts there, so
+        // the selection lies one pixel nearer to the first row and column.
+        let cases: [(media: ScanRegion?, width: Int, height: Int, x: Int, y: Int)] = [
+            // The media ends where it was asked to, a pixel shorter.
+            (mils(3, 3, 2997, 3497), 899, 1049, 299, 149),
+            // Either axis alone.
+            (mils(3, 0, 2997, 3500), 899, 1050, 299, 150), (mils(0, 3, 3000, 3497), 900, 1049, 300, 149),
+            // Media of the whole length ends a pixel beyond the selection.
+            (mils(3, 3, 3000, 3500), 900, 1050, 299, 149),
+            // Less than half a pixel moves nothing.
+            (mils(1, 1, 3000, 3500), 900, 1050, 300, 150),
+            // Media at the origin, and media that the scanner did not report.
+            (mils(0, 0, 3000, 3500), 900, 1050, 300, 150), (nil, 900, 1050, 300, 150),
+        ]
+        for (media, width, height, x, y) in cases {
+            let highlight = CGRect(origin: CGPoint(x: x, y: y), size: size)
+            let reply = try ScanFixtures.sample(width: width, height: height, highlight: highlight)
+            for reported in [ScanFrame.media, nil] {
+                let frame = ScanImage(
+                    bytes: reply, settings: settings, regionInMils: ticket, reported: reported,
+                    mediaInMils: media)
+                try assertOnlyHighlight(frame.convert(), size: size)
+            }
+        }
+        // Without a report, media that is a pixel short still begins at the
+        // origin, and has lost the last column and row of the selection.
+        let short = CGRect(x: 300, y: 150, width: 599, height: 899)
+        let unreported = ScanImage(
+            bytes: try ScanFixtures.sample(width: 899, height: 1049, highlight: short), settings: settings,
+            regionInMils: ticket)
+        try assertOnlyHighlight(unreported.convert(), size: short.size)
+
+        // A selection one pixel from the origin is its own media within a
+        // pixel: 334 mils from 3, in 337 mils. An image of 101 pixels is as
+        // long as that media from the origin. Where the scanner reported
+        // that its area begins with the selection, the page does too.
+        let near = ScanRegion(x: 1, y: 1, width: 100, height: 100)
+        let flush = try ScanSettings(format: .png, region: near)
+        let edges = try near.wsd(on: Platen(width: 8500, height: 11680))
+        XCTAssertEqual(edges, mils(3, 3, 334, 334))
+        let page = CGSize(width: 100, height: 100)
+        for (media, corner) in [(mils(3, 3, 334, 334), 0), (mils(0, 0, 337, 337), 1)] {
+            let highlight = CGRect(origin: CGPoint(x: corner, y: corner), size: page)
+            let frame = ScanImage(
+                bytes: try ScanFixtures.sample(width: 101, height: 101, highlight: highlight),
+                settings: flush, regionInMils: edges, mediaInMils: media)
+            try assertOnlyHighlight(frame.convert(), size: page)
+        }
+        // A selection at the origin begins with an image that starts after it.
+        let corner = try ScanSettings(format: .png, region: ScanRegion(width: 600, height: 900))
+        let first = try corner.region.wsd(on: Platen(width: 8500, height: 11680))
+        let rest = CGRect(x: 0, y: 0, width: 599, height: 899)
+        let late = ScanImage(
+            bytes: try ScanFixtures.sample(width: 599, height: 899, highlight: rest), settings: corner,
+            regionInMils: first, mediaInMils: mils(3, 3, 1997, 2997))
+        try assertOnlyHighlight(late.convert(), size: rest.size)
     }
 
     func testColorScanNeedsAnImageWithColorChannels() throws {
@@ -1425,6 +1507,49 @@ final class OutputTests: XCTestCase {
         }
     }
 
+    func testOnlyApplicationAndCommentSegmentsOfAJPEGAreSkipped() throws {
+        // A decoder passes over the segments of an application and over
+        // comments. Every other marker that is not read here is reserved, or
+        // belongs to a kind of JPEG that is not read. Its segment has a
+        // length like any other, so the codes can be followed behind it.
+        // Image I/O decodes a TIFF strip with such a segment as black, in a
+        // page that it calls complete.
+        let plain = ScanFixtures.flatJPEG(width: 64, height: 48, sampling: [0x22, 0x11, 0x11])
+        let skipped: [UInt8] = [0xE0, 0xE1, 0xE2, 0xED, 0xEF, 0xFE]
+        // Reserved markers, an arithmetic coder, a hierarchy of frames and
+        // the extensions of the format.
+        let others: [UInt8] = [0x02, 0x4F, 0xBF, 0xC8, 0xCC, 0xDE, 0xDF, 0xF0, 0xF7, 0xFD]
+        for marker in skipped + others {
+            for body in [[], [1, 2, 3]] as [[UInt8]] {
+                // After the start of the image, and before its end.
+                for place in [2, plain.count - 2] {
+                    let segment = [0xFF, marker, 0, UInt8(body.count + 2)] + body
+                    let jpeg = plain.prefix(place) + segment + plain.dropFirst(place)
+                    let whole = skipped.contains(marker)
+                    let note = "\(String(marker, radix: 16)) of \(body.count) bytes at \(place)"
+                    try assertTone(whole, whole: whole, of: jpeg, as: .jpeg, 64, 48, color: .color, note)
+                    let file = try ScanFixtures.tiff(
+                        width: 64, height: 48, jpeg: jpeg, photometric: 6, subsampling: [2, 2])
+                    try assertTone(whole, whole: whole, of: file, as: .tiff, 64, 48, color: .color, note)
+                }
+            }
+        }
+        // The tables that the strips of a TIFF share are held to the same.
+        let packed = [kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: 7]]
+        let tiff = try ScanFixtures.encoded(ScanFixtures.noise(width: 300, height: 900), as: .tiff, packed)
+        try XCTSkipUnless(
+            try ScanFixtures.tiff(tiff, tag: 259).values == [7], "Image I/O wrote no JPEG strips here.")
+        let (tables, _) = try ScanFixtures.tiff(tiff, tag: 347)
+        // The first table of the shared ones gives way to a segment of the
+        // same length with another marker.
+        XCTAssertEqual(Array(tables[..<4].map(UInt8.init)), [0xFF, 0xD8, 0xFF, 0xDB])
+        try assertConversion(true, of: tiff, 300, 900)
+        for marker in [0x02, 0xF0] {
+            let file = try ScanFixtures.tiff(tiff, tag: 347, set: [3: marker]).file
+            try assertConversion(false, of: file, 300, 900, "tables with \(marker)")
+        }
+    }
+
     func testJPEGStripsOfATIFFHaveTheSamplingThatItsDirectoryGives() throws {
         // Image I/O writes red, green and blue, each with one sample for a
         // pixel. All three use the same tables, and 320 pixels are a whole
@@ -1747,7 +1872,7 @@ final class OutputTests: XCTestCase {
         let quarter = ScanFixtures.luminance(width: 64, height: 48, across: 2, down: 2)
         XCTAssertEqual(try ScanFixtures.tiff(quarter, tag: 279).values, [4608])
         XCTAssertEqual(try ScanFixtures.tiff(quarter, tag: 530).values, [2, 2])
-        XCTAssertEqual(RasterFile.samples(of: quarter, as: .tiff), .color)
+        XCTAssertEqual(RasterFile.samples(of: quarter, as: .tiff), .differences)
         try assertLevels(of: quarter, 64, 48)
         // Two each way is also what a directory without the field means.
         let unnamed = ScanFixtures.luminance(width: 64, height: 48, across: 2, down: 2, named: false)
@@ -1783,7 +1908,7 @@ final class OutputTests: XCTestCase {
                 let note = "\(across) × \(down), \(width) × \(height) in strips of \(rows ?? height)"
                 let (lengths, _) = try ScanFixtures.tiff(file, tag: 279)
                 XCTAssertEqual(lengths.count, (height + (rows ?? height) - 1) / (rows ?? height), note)
-                XCTAssertEqual(RasterFile.samples(of: file, as: .tiff), .color, note)
+                XCTAssertEqual(RasterFile.samples(of: file, as: .tiff), .differences, note)
                 if common.contains(factors) { try assertLevels(of: file, width, height, note) }
                 // Each strip is as long as its blocks, and no byte shorter.
                 for strip in Set([0, lengths.count - 1]) {
@@ -1892,6 +2017,134 @@ final class OutputTests: XCTestCase {
         XCTAssertEqual(lengths.values, [3 * 64 * 48])
         try assertConversion(
             false, of: ScanFixtures.tiff(colors, tag: 279, set: [0: 4608]).file, 64, 48, "a quarter")
+    }
+
+    /// The red, green and blue of the first and the last pixel of a page,
+    /// in any output format, and how many pixels it has each way.
+    private func corners(of page: Data, as format: ScanFormat) throws -> (size: [Int], pixels: [[Int]]) {
+        let canvas: CGContext
+        func bitmap(_ width: Int, _ height: Int) throws -> CGContext {
+            try XCTUnwrap(
+                CGContext(
+                    data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        }
+        if format == .pdf {
+            let document = try XCTUnwrap(CGPDFDocument(try XCTUnwrap(CGDataProvider(data: page as CFData))))
+            let sheet = try XCTUnwrap(document.page(at: 1))
+            // The page was made at 300 dpi, and a point is 1/72 inch.
+            let box = sheet.getBoxRect(.mediaBox)
+            canvas = try bitmap(Int((box.width * 300 / 72).rounded()), Int((box.height * 300 / 72).rounded()))
+            canvas.scaleBy(x: 300 / 72, y: 300 / 72)
+            canvas.drawPDFPage(sheet)
+        } else {
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(page as CFData, nil))
+            let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            canvas = try bitmap(image.width, image.height)
+            canvas.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        }
+        let pixels = try XCTUnwrap(canvas.data).assumingMemoryBound(to: UInt8.self)
+        let last = canvas.width * canvas.height - 1
+        return (
+            [canvas.width, canvas.height],
+            [0, last].map { pixel in (0..<3).map { Int(pixels[4 * pixel + $0]) } }
+        )
+    }
+
+    func testColorsOfALuminanceWithColorDifferencesReachEveryOutput() throws {
+        // A luminance of 76 with the differences 85 and 255 is red, and one
+        // of 29 with 255 and 107 is blue. Image I/O decodes the rows of such
+        // a TIFF to bytes of blue, green and red, in an image that names
+        // them red, green and blue. An encoder that takes the bytes as they
+        // are named writes the red page as a blue one. The gray of the
+        // pages above is the same either way, and tells nothing of that.
+        let tones: [(name: String, samples: [UInt8], colors: [UInt8])] = [
+            ("red", [76, 85, 255], [254, 0, 0]), ("blue", [29, 255, 107], [0, 0, 254]),
+        ]
+        // The whole page, and a selection that is cut from the input media.
+        let whole = ScanRegion(width: 64, height: 48)
+        let part = ScanRegion(x: 20, y: 10, width: 44, height: 38)
+        /// Every output of the page has the colors of the tone, and the
+        /// gray that the same colors have where the file holds them as red,
+        /// green and blue.
+        func assertColors(of file: Data, _ colors: [UInt8], _ note: String, line: UInt = #line) throws {
+            let plain = ScanFixtures.tiff(
+                width: 64, height: 48, littleEndian: true, data: [(0..<(64 * 48)).flatMap { _ in colors }])
+            XCTAssertEqual(RasterFile.samples(of: plain, as: .tiff), .color, line: line)
+            for region in [whole, part] {
+                for format in ScanFormat.allCases {
+                    let text = "\(note) \(format), \(region.width) wide"
+                    let color = try ScanSettings(format: format, region: region)
+                    let page = try corners(of: ScanImage.convert(file, settings: color), as: format)
+                    XCTAssertEqual(page.size, [region.width, region.height], text, line: line)
+                    for pixel in page.pixels {
+                        for (value, expected) in zip(pixel, colors) {
+                            XCTAssertEqual(value, Int(expected), accuracy: 3, text, line: line)
+                        }
+                    }
+                    let gray = try ScanSettings(color: .gray, format: format, region: region)
+                    let made = try corners(of: ScanImage.convert(file, settings: gray), as: format)
+                    let expected = try corners(of: ScanImage.convert(plain, settings: gray), as: format)
+                    XCTAssertEqual(made.size, expected.size, text, line: line)
+                    for (pixel, same) in zip(made.pixels, expected.pixels) {
+                        for (value, level) in zip(pixel, same) {
+                            XCTAssertEqual(value, level, accuracy: 3, "gray \(text)", line: line)
+                        }
+                    }
+                }
+            }
+        }
+        for (name, samples, colors) in tones {
+            // Every layout that is taken: fewer samples of the differences
+            // than pixels, a sample of each for every pixel, and a plane
+            // for each of the three.
+            for factors in [[1, 1], [2, 1], [2, 2], [1, 2], [4, 1], [4, 2], [4, 4]] {
+                let file = ScanFixtures.luminance(
+                    width: 64, height: 48, across: factors[0], down: factors[1], tone: samples)
+                XCTAssertEqual(RasterFile.samples(of: file, as: .tiff), .differences, "\(factors)")
+                try assertColors(of: file, colors, "\(name) \(factors)")
+            }
+            let planes = ScanFixtures.luminance(width: 64, height: 48, planes: true, tone: samples)
+            XCTAssertEqual(RasterFile.samples(of: planes, as: .tiff), .differences)
+            try assertColors(of: planes, colors, "\(name) in planes")
+        }
+        // The gray of red is not that of blue, so the gray pages above were
+        // held to the right one.
+        let gray = try ScanFixtures.settings(64, 48, color: .gray, format: .png)
+        let levels = try tones.map { tone in
+            let file = ScanFixtures.luminance(width: 64, height: 48, across: 2, down: 2, tone: tone.samples)
+            return try corners(of: ScanImage.convert(file, settings: gray), as: .png).pixels[0][0]
+        }
+        XCTAssertGreaterThan(levels[0], levels[1] + 30)
+
+        // The strips of a JPEG hold the same kind of samples. Image I/O
+        // names their bytes as it decodes them, and they are colors like
+        // any others. The luminance and one difference lie 64 steps below
+        // the middle of their range, and the other difference 126 above it.
+        let strips: [(name: String, first: [Int], colors: [UInt8])] = [
+            ("red", [-32, -32, 63], [241, 0, 0]), ("blue", [-32, 63, -32], [0, 66, 255]),
+        ]
+        let layouts: [(given: [Int], factors: [UInt8])] = [
+            ([2, 2], [0x22, 0x11, 0x11]), ([2, 1], [0x21, 0x11, 0x11]), ([1, 1], [0x11, 0x11, 0x11]),
+        ]
+        for (name, first, colors) in strips {
+            for (given, factors) in layouts {
+                let jpeg = ScanFixtures.flatJPEG(width: 64, height: 48, sampling: factors, first: first)
+                let file = try ScanFixtures.tiff(
+                    width: 64, height: 48, jpeg: jpeg, photometric: 6, subsampling: given)
+                XCTAssertEqual(RasterFile.samples(of: file, as: .tiff), .color, "\(name) \(given)")
+                for region in [whole, part] {
+                    for format in ScanFormat.allCases {
+                        let settings = try ScanSettings(format: format, region: region)
+                        let page = try corners(of: ScanImage.convert(file, settings: settings), as: format)
+                        for (value, expected) in zip(page.pixels[0] + page.pixels[1], colors + colors) {
+                            XCTAssertEqual(
+                                value, Int(expected), accuracy: 3, "\(name) \(given) \(format) strips")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     func testDamagedSampleCountOfATIFFSizesNothing() throws {

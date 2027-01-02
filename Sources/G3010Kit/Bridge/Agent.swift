@@ -183,12 +183,16 @@ struct Agent {
     /// A query is a launchctl of its own and takes time too. The next one is
     /// due a fifth of a second after this one began, and at once where this
     /// one took longer. None begins after the time is up, so the wait lasts
-    /// that time and what the last query still takes to answer.
+    /// that time and what the last query still takes to answer. A pause can
+    /// last longer than it was asked to, so the clock is read again after it
+    /// and decides whether the next query still begins.
     private func gone() throws -> Bool {
-        let end = uptime() + UInt64(Self.stopQueries) * Self.stopInterval
+        var asked = uptime()
+        let end = asked + UInt64(Self.stopQueries) * Self.stopInterval
         var failure: Error?
-        while true {
-            let asked = uptime()
+        // The first query is always made. Each further one begins only
+        // while the clock, as it reads after the pause, is short of the end.
+        repeat {
             do {
                 if try !loaded() { return true }
                 failure = nil
@@ -197,7 +201,8 @@ struct Agent {
             let next = max(asked + Self.stopInterval, now)
             guard next < end else { break }
             if next > now { pause(TimeInterval(next - now) / 1_000_000_000) }
-        }
+            asked = uptime()
+        } while asked < end
         if let failure { throw failure }
         return false
     }

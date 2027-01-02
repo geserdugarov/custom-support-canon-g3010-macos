@@ -3,7 +3,11 @@ import Foundation
 /// WS-Scan carries a SOAP envelope in multipart/related, and the image of a
 /// page with it. A reply without a page, like a job, a fault or the settings
 /// of the scanner, can come as the envelope alone in the same packaging.
-/// Delimiters must start a line and the XOP reference must name the image.
+/// A delimiter is a line of its own, and the XOP reference must name the
+/// image. Only spaces and tabs can follow the boundary on that line, which a
+/// transport is free to add. What comes before the first delimiter is a
+/// preamble for readers that know no packages, and is not read. A field of a
+/// part can go on in further lines that start with a space or a tab.
 /// The envelope is the part that the `start` parameter names. A package
 /// without that parameter has it as the first part, which then needs no
 /// Content-ID, because nothing refers to it.
@@ -38,19 +42,51 @@ struct MTOM {
         let endHeaders = Data("\r\n\r\n".utf8)
         let crlf = Data("\r\n".utf8)
         let final = Data("--".utf8)
-        var remaining = bytes[...]
-        if remaining.starts(with: crlf) { remaining = remaining.dropFirst(2) }
-        guard remaining.starts(with: separator) else { throw malformed }
-        remaining = remaining.dropFirst(separator.count)
 
+        /// What follows a boundary on its line, where that line is a
+        /// delimiter: whether two hyphens close the package there, and the
+        /// rest of the data from the end of the line on. Spaces and tabs
+        /// before that end are padding. The closing delimiter can also be
+        /// the last of the data.
+        func ending(_ tail: Data.SubSequence) -> (closes: Bool, rest: Data.SubSequence)? {
+            let closes = tail.starts(with: final)
+            let rest = tail.dropFirst(closes ? 2 : 0).drop { $0 == 0x20 || $0 == 0x09 }
+            return rest.starts(with: crlf) || (closes && rest.isEmpty) ? (closes, rest) : nil
+        }
+        /// The next delimiter in `data` and where the line break before it
+        /// begins. A boundary in a line that holds anything else is none.
+        /// The `first` delimiter of a package can also start the data.
+        func delimiter(
+            in data: Data.SubSequence, first: Bool = false
+        ) -> (start: Data.Index, closes: Bool, rest: Data.SubSequence)? {
+            if first, data.starts(with: separator), let found = ending(data.dropFirst(separator.count)) {
+                return (data.startIndex, found.closes, found.rest)
+            }
+            var search = data
+            while let marker = search.range(of: divider) {
+                search = data[marker.upperBound...]
+                if let found = ending(search) { return (marker.lowerBound, found.closes, found.rest) }
+            }
+            return nil
+        }
+
+        // Everything before the first delimiter is the preamble.
+        guard var next = delimiter(in: bytes[...], first: true) else { throw malformed }
         var parts: [(id: String?, body: Data.SubSequence)] = []
-        while !remaining.starts(with: final) {
-            guard parts.count < 2, remaining.starts(with: crlf),
+        while !next.closes {
+            // The fields of a part follow the line of its delimiter.
+            let remaining = next.rest
+            guard parts.count < 2,
                 let end = remaining.prefix(16_384).range(of: endHeaders),
                 let header = String(data: remaining[..<end.lowerBound], encoding: .utf8)
             else { throw malformed }
+            // A line that starts with a space or a tab goes on with the
+            // field before it. The line break between them is no part of
+            // the value.
+            let unfolded = header.replacingOccurrences(of: "\r\n ", with: " ")
+                .replacingOccurrences(of: "\r\n\t", with: "\t")
             var id: String?
-            for line in header.components(separatedBy: "\r\n") {
+            for line in unfolded.components(separatedBy: "\r\n") {
                 let fields = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
                 guard fields.count == 2 else { continue }
                 let value = fields[1].trimmingCharacters(in: .whitespaces)
@@ -66,20 +102,12 @@ struct MTOM {
             }
             // A part can do without a Content-ID, but not with an empty one.
             guard id != "" else { throw malformed }
-            remaining = remaining[end.upperBound...]
-            var search = remaining
-            while true {
-                guard let marker = search.range(of: divider) else { throw malformed }
-                let tail = remaining[marker.upperBound...]
-                if tail.starts(with: final) || tail.starts(with: crlf) {
-                    let body = remaining[..<marker.lowerBound]
-                    guard !body.isEmpty else { throw malformed }
-                    parts.append((id, body))
-                    remaining = tail
-                    break
-                }
-                search = tail
+            let content = remaining[end.upperBound...]
+            guard let found = delimiter(in: content), found.start > content.startIndex else {
+                throw malformed
             }
+            parts.append((id, content[..<found.start]))
+            next = found
         }
         // The envelope is the part that `start` names, and the first one
         // without it. The other part, where there is one, is the image.

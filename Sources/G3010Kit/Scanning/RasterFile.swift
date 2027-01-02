@@ -9,7 +9,11 @@ enum RasterFile {
     /// What a pixel is made of, as the file itself says: gray alone, with or
     /// without transparency, or colors. Image I/O decodes some gray files
     /// with three channels, so the image that it returns does not tell.
-    enum Samples: Equatable { case gray, color }
+    /// `differences` are the colors of a TIFF whose rows are not compressed
+    /// and hold a luminance with two color differences. Image I/O decodes
+    /// them to bytes of blue, green and red, in an image that names them
+    /// red, green and blue.
+    enum Samples: Equatable { case gray, color, differences }
 
     static func isWhole(_ bytes: Data, as type: UTType) -> Bool { samples(of: bytes, as: type) != nil }
 
@@ -240,7 +244,8 @@ enum RasterFile {
         func rows(_ piece: Int) -> Int { tiled ? down : min(down, lines - piece * down) }
         let meaning = lists[photometric]?.first
         let whole: Bool
-        switch lists[compression]?.first ?? 1 {
+        let compressed = lists[compression]?.first ?? 1
+        switch compressed {
         case 1:
             // The pixels across and down that share one sample of each
             // color difference. Every other kind of sample comes one for a
@@ -310,6 +315,7 @@ enum RasterFile {
         default: whole = false
         }
         guard whole else { return nil }
+        if compressed == 1, meaning == 6 { return .differences }
         return (meaning ?? 0) > 1 ? .color : .gray
     }
 }

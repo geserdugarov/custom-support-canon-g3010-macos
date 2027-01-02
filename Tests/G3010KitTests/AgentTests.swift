@@ -37,6 +37,8 @@ final class AgentTests: XCTestCase {
     private var clock: UInt64 = 0
     /// The nanoseconds that each query of the agent's state takes.
     private var queryTime: UInt64 = 0
+    /// The nanoseconds that each pause lasts longer than it was asked to.
+    private var oversleep: UInt64 = 0
     /// When launchctl was asked to stop the agent, when the last query
     /// began, and the pauses between the queries.
     private var (stopRequested, lastQuery, pauses): (UInt64, UInt64, [TimeInterval]) = (0, 0, [])
@@ -106,7 +108,7 @@ final class AgentTests: XCTestCase {
             pause: {
                 if self.queryTime == 0 { XCTAssertEqual($0, 0.2) }
                 self.pauses.append($0)
-                self.clock += UInt64(($0 * 1_000_000_000).rounded())
+                self.clock += UInt64(($0 * 1_000_000_000).rounded()) + self.oversleep
             },
             uptime: { self.clock })
     }
@@ -613,6 +615,26 @@ final class AgentTests: XCTestCase {
             for length in pauses { XCTAssertEqual(length, pause ?? 0, accuracy: 1e-9, "\(query)") }
             (lingering, bootedOut, loaded) = (0, false, true)
         }
+        // A pause can last longer than it was asked to, as any sleep can.
+        // The clock is read again after it, and no query begins once the
+        // time is up: not the one that a pause of 0.2 seconds from 34.65
+        // would be in time for, 0.45 seconds later.
+        for (late, queries) in [(second / 4, 78), (second, 30), (40 * second, 1)] {
+            (queryTime, oversleep, lingering, operations, pauses) = (0, late, .max, [], [])
+            XCTAssertThrowsError(try agent.stop(), "\(late)") {
+                XCTAssertEqual($0 as? Problem, Problem("The AirScan agent is still stopping."))
+            }
+            XCTAssertEqual(operations.count, 2 + queries, "\(late)")
+            XCTAssertLessThan(lastQuery, stopRequested + time, "\(late)")
+            (lingering, bootedOut, loaded) = (0, false, true)
+        }
+        // A query that fails before such a pause is still the last answer.
+        (oversleep, unreadableAfterBootout, lingering, operations) = (40 * second, 1, .max, [])
+        XCTAssertThrowsError(try agent.stop()) {
+            XCTAssertTrue("\($0)".contains("Cannot read the AirScan agent's state."), "\($0)")
+        }
+        XCTAssertEqual(operations, ["print", "bootout", "print"])
+        (oversleep, unreadableAfterBootout, lingering, bootedOut, loaded) = (0, 0, 0, false, true)
         // The agent is gone by the third query, which ends the wait.
         (queryTime, lingering, operations) = (second / 2, 2, [])
         try agent.stop()

@@ -141,9 +141,12 @@ struct WSTicket {
     /// Verify the settings that the scanner reports before retrieval. The
     /// result is the frame it announced, where the area it reports names
     /// only one. That area is its region, or its input media without one.
-    func validateFinalParameters(in response: Element) throws -> ScanFrame? {
+    /// Where it can be the input media, the result has the area as well.
+    /// The scanner's pixel grid can move the near edges of the media a pixel
+    /// from the origin of the bed, and the image starts where they are.
+    func validateFinalParameters(in response: Element) throws -> (frame: ScanFrame?, media: ScanRegion?) {
         // MustHonor covers devices that omit the final parameters.
-        guard let final = try response.optional("DocumentFinalParameters") else { return nil }
+        guard let final = try response.optional("DocumentFinalParameters") else { return (nil, nil) }
         // The ticket does not insist on its format, so the scanner can choose
         // another. The converter reads the rasters that a ticket asks for,
         // and a page in any other format would be scanned for nothing.
@@ -196,7 +199,7 @@ struct WSTicket {
             used = try ScanRegion(
                 width: input.number("Width"), height: input.number("Height"), unitsPerInch: 1000)
         } else {
-            return nil
+            return (nil, nil)
         }
         // An area without a width or a height holds no page. The pixel that
         // an edge can move by would otherwise allow it for a selection that
@@ -228,7 +231,7 @@ struct WSTicket {
         guard kept || media else { throw Problem("The scanner changed the requested scan area.") }
         // A selection within a pixel of the bed's origin is both. The size
         // of the image then has to tell them apart.
-        return kept == media ? nil : kept ? .selection : .media
+        return (kept == media ? nil : kept ? .selection : .media, media ? used : nil)
     }
 }
 

@@ -588,6 +588,73 @@ final class ScannerTests: XCTestCase {
         XCTAssertNil(try scanner.read(flush, cancel: Cancellation()).reported)
     }
 
+    func testReportedOriginOfTheInputMediaReachesTheConverter() throws {
+        // One inch from the left: 1000, 500, 2000 and 3000 mils in the
+        // ticket, in 3000 × 3500 mils of input media. That is the pixels
+        // from 300 to 900 across, and from 150 to 1050 down.
+        let settings = try ScanSettings(
+            format: .png, region: ScanRegion(x: 300, y: 150, width: 600, height: 900))
+        func region(_ x: Int, _ y: Int, _ width: Int, _ height: Int) -> String {
+            """
+            <ScanRegion>
+            <ScanRegionXOffset>\(x)</ScanRegionXOffset><ScanRegionYOffset>\(y)</ScanRegionYOffset>
+            <ScanRegionWidth>\(width)</ScanRegionWidth><ScanRegionHeight>\(height)</ScanRegionHeight>
+            </ScanRegion>
+            """
+        }
+        func mils(_ x: Int, _ y: Int, _ width: Int, _ height: Int) -> ScanRegion {
+            ScanRegion(x: x, y: y, width: width, height: height, unitsPerInch: 1000)
+        }
+        // The scanner reports the media within a pixel: it starts 3 mils
+        // from the origin, and the image has one row and column fewer. The
+        // page still has every pixel of the selection, from its first one.
+        let cases: [(String, ScanRegion, Int, Int)] = [
+            (region(3, 3, 2997, 3497), mils(3, 3, 2997, 3497), 899, 1049),
+            (region(3, 0, 2997, 3500), mils(3, 0, 2997, 3500), 899, 1050),
+            (region(0, 0, 3000, 3500), mils(0, 0, 3000, 3500), 900, 1050),
+        ]
+        for (reported, media, width, height) in cases {
+            let corner = CGRect(
+                x: 300 - (900 - width), y: 150 - (1050 - height), width: 600, height: 900)
+            device.retrieve = {
+                Fixture.multipart(try Fixture.sample(width: width, height: height, highlight: corner))
+            }
+            assertRetrieval(true, of: settings, front: reported)
+            let image = try scanner.read(settings, cancel: Cancellation())
+            XCTAssertEqual(image.reported, .media, reported)
+            XCTAssertEqual(image.mediaInMils, media, reported)
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(image.convert() as CFData, nil))
+            let page = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            XCTAssertEqual([page.width, page.height], [600, 900], reported)
+            // Every pixel is one of the selection, which the reply marks.
+            let canvas = try XCTUnwrap(
+                CGContext(
+                    data: nil, width: 600, height: 900, bitsPerComponent: 8, bytesPerRow: 2400,
+                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            canvas.draw(page, in: CGRect(x: 0, y: 0, width: 600, height: 900))
+            let pixels = try XCTUnwrap(canvas.data).assumingMemoryBound(to: UInt8.self)
+            XCTAssertTrue((0..<(600 * 900)).allSatisfy { pixels[4 * $0 + 1] > 240 }, reported)
+        }
+        // Media without a region lies at the origin, and a selection alone
+        // or no final parameters name no media.
+        let size =
+            "<InputSize><InputMediaSize><Width>3000</Width><Height>3500</Height></InputMediaSize></InputSize>"
+        assertRetrieval(true, of: settings, document: size)
+        XCTAssertEqual(try scanner.read(settings, cancel: Cancellation()).mediaInMils, mils(0, 0, 3000, 3500))
+        assertRetrieval(true, of: settings, front: region(1003, 503, 1997, 2997))
+        let kept = try scanner.read(settings, cancel: Cancellation())
+        XCTAssertEqual(kept.reported, .selection)
+        XCTAssertNil(kept.mediaInMils)
+        device.job = Fixture.job
+        XCTAssertNil(try scanner.read(settings, cancel: Cancellation()).mediaInMils)
+        // A selection within a pixel of the origin can be its own media.
+        let flush = try ScanSettings(region: ScanRegion(x: 1, y: 1, width: 100, height: 100))
+        assertRetrieval(true, of: flush, front: region(3, 3, 334, 334))
+        let both = try scanner.read(flush, cancel: Cancellation())
+        XCTAssertNil(both.reported)
+        XCTAssertEqual(both.mediaInMils, mils(3, 3, 334, 334))
+    }
+
     func testAnnouncedImageSizeReachesTheConverter() throws {
         func information(_ front: String) -> String {
             "<ImageInformation><MediaFrontImageInfo>\(front)</MediaFrontImageInfo></ImageInformation>"

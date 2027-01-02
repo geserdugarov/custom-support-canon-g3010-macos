@@ -41,9 +41,13 @@ enum ScanFixtures {
     }
 
     /// The header of a part with the given Content-ID, or without one.
-    private static func part(_ id: String?, _ field: String) -> Data {
-        Data("--Example42\r\n\(id.map { "Content-ID: \($0)\r\n" } ?? "")\(field)\r\n\r\n".utf8)
+    /// `padding` follows the boundary on the line of its delimiter.
+    private static func part(_ id: String?, _ field: String, padding: String = "") -> Data {
+        Data("--Example42\(padding)\r\n\(id.map { "Content-ID: \($0)\r\n" } ?? "")\(field)\r\n\r\n".utf8)
     }
+
+    /// The delimiter that closes a package, with its line break before it.
+    private static func close(padding: String = "") -> Data { Data("\r\n--Example42--\(padding)\r\n".utf8) }
 
     /// The fields of a SOAP part, which can say how its bytes are encoded.
     private static func control(_ encoding: String?) -> String {
@@ -55,13 +59,16 @@ enum ScanFixtures {
 
     /// The reply as a multipart package of its SOAP part alone, which a
     /// device can send where no image follows. The part has the Content-ID
-    /// `id`, and the package names `start` as its SOAP part.
+    /// `id`, and the package names `start` as its SOAP part. The `preamble`
+    /// comes before the first delimiter, and `padding` after the boundary
+    /// of each one.
     static func related(
-        _ reply: HTTPReply, start: String? = "<control>", id: String? = "<control>", encoding: String? = nil
+        _ reply: HTTPReply, start: String? = "<control>", id: String? = "<control>", encoding: String? = nil,
+        preamble: String = "", padding: String = ""
     ) -> HTTPReply {
-        var data = part(id, control(encoding))
+        var data = Data(preamble.utf8) + part(id, control(encoding), padding: padding)
         data += reply.data
-        data += Data("\r\n--Example42--\r\n".utf8)
+        data += close(padding: padding)
         return HTTPReply(
             status: reply.status,
             contentType: "multipart/related; type=\"application/xop+xml\";\(root(start)) boundary=Example42",
@@ -69,19 +76,22 @@ enum ScanFixtures {
     }
 
     /// A page with its image. The SOAP part has the Content-ID `control`
-    /// and the image has `page`, and the package names `start`.
+    /// and the image has `page`, and the package names `start`. The
+    /// `preamble` comes before the first delimiter, and `padding` after the
+    /// boundary of each one.
     static func multipart(
         _ image: Data, reference: String = "page%40device", control: String? = "<control>",
-        start: String? = "<control>", page: String? = "<page@device>", encoding: String? = nil
+        start: String? = "<control>", page: String? = "<page@device>", encoding: String? = nil,
+        preamble: String = "", padding: String = ""
     ) -> HTTPReply {
         let include = """
             <ScanData><x:Include xmlns:x="http://www.w3.org/2004/08/xop/include" href="cid:\(reference)"/></ScanData>
             """
-        var data = part(control, Self.control(encoding))
+        var data = Data(preamble.utf8) + part(control, Self.control(encoding), padding: padding)
         data += reply(.retrieve, include).data
-        data += Data("\r\n".utf8) + part(page, "Content-Transfer-Encoding: binary")
+        data += Data("\r\n".utf8) + part(page, "Content-Transfer-Encoding: binary", padding: padding)
         data += image
-        data += Data("\r\n--Example42--\r\n".utf8)
+        data += close(padding: padding)
         return HTTPReply(
             status: 200, contentType: "multipart/related;\(root(start)) boundary=\"Example42\"", data: data)
     }

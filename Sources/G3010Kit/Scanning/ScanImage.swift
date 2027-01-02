@@ -16,6 +16,10 @@ struct ScanImage {
     var bedInMils: Platen? = nil
     /// The frame that the scanner announced for this job, if it named one.
     var reported: ScanFrame? = nil
+    /// The input media that the scanner announced for this job, where the
+    /// area that it reported can be that. Its pixel grid can move the near
+    /// edges of the media a pixel from the origin of the bed.
+    var mediaInMils: ScanRegion? = nil
     /// The pixel size that the scanner announced for this job, if it did.
     var announced: PixelSize? = nil
 
@@ -63,7 +67,7 @@ struct ScanImage {
         // file has to hold them, and not the decoded image alone. Image I/O
         // decodes a gray JPEG of twelve bits as red, green and blue.
         let space = image.colorSpace
-        let colored = held == .color && (space?.baseColorSpace ?? space)?.model == .rgb
+        let colored = held != .gray && (space?.baseColorSpace ?? space)?.model == .rgb
         guard settings.color == .gray || colored else {
             throw Problem("The scanner returned an image without color for a color scan.")
         }
@@ -71,7 +75,8 @@ struct ScanImage {
         let stated = [kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight].compactMap {
             (properties[$0] as? NSNumber)?.doubleValue
         }
-        let page = try samples(of: selection(in: image, density: stated))
+        let page = try samples(
+            of: selection(in: image, density: stated), reordered: held == .differences)
         let dpi = settings.dpi
         if settings.format == .pdf { return try pdf(page) }
         // Avoid a second lossy pass when a complete JPEG already carries
@@ -121,11 +126,16 @@ struct ScanImage {
         /// The pixels to keep on one axis when the reply holds the whole input
         /// `media` and when it is an already cropped `page`, where each fits.
         /// `asked` is the length of the selection before it was clipped.
+        /// The media that the scanner reported begins `start` units from the
+        /// origin of the bed, and the first pixel of its image lies there.
+        /// The edges of the selection are that many pixels nearer in it. A
+        /// selection that begins before the media begins with its image.
         func bounds(
-            _ extent: Int, offset: Int, length: Int, asked: Int, bed: Int
+            _ extent: Int, offset: Int, length: Int, asked: Int, bed: Int, start: Int
         ) -> (media: Range<Int>?, page: Range<Int>?, exact: Bool) {
-            let origin = pixels(offset)
-            let end = max(origin + 1, pixels(offset + length))
+            let skipped = pixels(start)
+            let origin = max(0, pixels(offset) - skipped)
+            let end = max(origin + 1, pixels(offset + length) - skipped)
             // A scanner that crops sizes the page from the region length.
             // The difference of two rounded edges can be a pixel off.
             let size = max(1, pixels(length))
@@ -144,16 +154,21 @@ struct ScanImage {
             // pixel. A longer reply has another resolution.
             let fits =
                 extent >= origin + least(of: end - origin) && (origin == 0 || extent >= end - 1)
-                && extent <= pixels(bed) + 1
+                && extent <= pixels(bed) + 1 - skipped
             let media = fits ? origin..<min(end, extent) : nil
             let page = (least(of: size)...(size + 1)).contains(extent) ? 0..<min(size, extent) : nil
             // The media length is evidence of whole media only where a cropped
             // page has another length, even if the offset rounds to no pixels.
             return (media, page, extent == end && end != size)
         }
-        let width = bounds(image.width, offset: r.x, length: r.width, asked: asked.width, bed: bed.width)
+        // The reported media is measured like the ticket, which it answers.
+        let media = regionInMils == nil ? nil : mediaInMils
+        let width = bounds(
+            image.width, offset: r.x, length: r.width, asked: asked.width, bed: bed.width,
+            start: media?.x ?? 0)
         let height = bounds(
-            image.height, offset: r.y, length: r.height, asked: asked.height, bed: bed.height)
+            image.height, offset: r.y, length: r.height, asked: asked.height, bed: bed.height,
+            start: media?.y ?? 0)
         // The reply is one kind of frame, so a reading has to fit both axes.
         // A scanner that announced its frame has settled which one it is.
         var frame: (x: Range<Int>, y: Range<Int>)?
@@ -189,14 +204,27 @@ struct ScanImage {
     /// or of red, green and blue each, and nothing besides. A raster that is
     /// deeper, that looks its colors up in a table or that is transparent in
     /// places would reach some output formats as it is, so it is drawn as
-    /// those samples. One that holds them already is kept.
-    private func samples(of image: CGImage) throws -> CGImage {
+    /// those samples. One that holds them already is kept. A `reordered`
+    /// raster holds its bytes in another order than it names them in. It
+    /// shows its colors only where it is drawn as red, green and blue. An
+    /// encoder reads the bytes as they are named, with red and blue
+    /// exchanged, and so does the gray that is made of them. Such a raster
+    /// is therefore drawn as its colors first, whatever the page is made of.
+    private func samples(of image: CGImage, reordered: Bool) throws -> CGImage {
         let gray = settings.color == .gray
+        let image = reordered ? try drawn(image, gray: false) : image
         let model: CGColorSpaceModel = gray ? .monochrome : .rgb
         let opaque: [CGImageAlphaInfo] = [.none, .noneSkipLast, .noneSkipFirst]
         if image.colorSpace?.model == model, image.bitsPerComponent == 8, opaque.contains(image.alphaInfo) {
             return image
         }
+        return try drawn(image, gray: gray)
+    }
+
+    /// The raster in a bitmap of its own, with eight bits of gray or of red,
+    /// green and blue for each pixel.
+    private func drawn(_ image: CGImage, gray: Bool) throws -> CGImage {
+        let model: CGColorSpaceModel = gray ? .monochrome : .rgb
         let failure = Problem("Cannot convert the scan to \(gray ? "grayscale" : "8-bit color").")
         // Samples that only get another depth stay in their own color space.
         // The colors of a table are those of the space under it.

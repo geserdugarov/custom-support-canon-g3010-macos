@@ -52,7 +52,8 @@ struct WSScanner {
             let bytes = try multipart.resolve(response)
             return ScanImage(
                 bytes: bytes, settings: settings, regionInMils: ticket.regionInMils,
-                bedInMils: ticket.bed, reported: reported, announced: announced)
+                bedInMils: ticket.bed, reported: reported.frame, mediaInMils: reported.media,
+                announced: announced)
         } catch {
             // A separate, short request can still reach the scanner when
             // the user has already interrupted the retrieval connection.

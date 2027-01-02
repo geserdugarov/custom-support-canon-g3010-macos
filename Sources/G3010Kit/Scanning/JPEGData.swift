@@ -19,7 +19,9 @@ import Foundation
 /// for one of every other component. With other factors it decodes a black
 /// page that it calls complete, or a page that it calls cut short. This reads
 /// the sequential frames that a scanner writes as the page passes. Any other
-/// kind of frame is not accepted.
+/// kind of frame is not accepted. Of the segments that are not read here,
+/// only those of an application and comments are passed over. No other
+/// marker is accepted.
 extension RasterFile {
     /// Three components are a luminance with two color differences, or red,
     /// green and blue. Image I/O takes four for the inks of a print, and
@@ -88,10 +90,15 @@ struct JPEGCodes {
                     codes.baseAddress.map { data.follow(scan, codes: $0, interval: interval) } ?? false
                 }
                 guard whole else { return nil }
+            // A decoder passes over what an application adds, and comments.
+            case 0xE0...0xEF, 0xFE: guard data.segment() != nil else { return nil }
             // Progressive, lossless and arithmetic frames, a height that
             // follows the scan, and markers that stand alone or in a scan.
-            case 0xC2, 0xC3, 0xC5...0xCF, 0xDC, 0xD0...0xD8, 0x01: return nil
-            default: guard data.segment() != nil else { return nil }
+            // The rest are reserved, or belong to a hierarchy of frames and
+            // to extensions that are not read here. Their segments have a
+            // length too, so the codes could be followed behind them. Image
+            // I/O decodes a TIFF strip that holds one as black.
+            default: return nil
             }
         }
         return nil
