@@ -872,27 +872,42 @@ final class AgentTests: XCTestCase {
         try agent.install(bridge)
         let fm = FileManager.default
         let program = Data("first version".utf8)
-        /// Both files of the agent are there, as they were installed.
-        func assertInstalled(_ note: String, line: UInt = #line) throws {
+        /// The rights to the executable, which its owner can change in a
+        /// folder that gives up no file as well.
+        func permit(_ mode: Int) throws {
+            try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: files.binary.path)
+        }
+        /// Both files of the agent are there, as they were installed, and
+        /// the executable has the rights that it had.
+        func assertInstalled(_ note: String, mode: Int = 0o700, line: UInt = #line) throws {
             XCTAssertEqual(try files.configuration(), bridge, note, line: line)
+            let found = try fm.attributesOfItem(atPath: files.binary.path)[.posixPermissions] as? Int
+            XCTAssertEqual(found, mode, note, line: line)
+            try permit(0o700)
             XCTAssertEqual(try files.backupBinary(), program, note, line: line)
-            let mode = try fm.attributesOfItem(atPath: files.binary.path)[.posixPermissions] as? Int
-            XCTAssertEqual(mode, 0o700, note, line: line)
+            try permit(mode)
         }
         // The executable is removed first. A folder that gives up no file
         // keeps the executable, or the definition. That one starts its
         // program at every login, so the executable is put back beside it.
+        // One that cannot be read is put back like any other, since a file
+        // gets another name by the rights to its folder alone.
         for (folder, kept) in [(files.support, files.binary), (files.agents, files.plist)] {
             try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
             defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
-            for running in [true, false] {
-                loaded = running
-                XCTAssertThrowsError(try agent.uninstall(), folder.path) {
-                    XCTAssertEqual($0 as? Problem, Problem("Cannot remove \(kept.path)."))
+            for mode in [0o700, 0o100, 0] {
+                try permit(mode)
+                XCTAssertEqual(try? files.backupBinary(), mode == 0o700 ? program : nil)
+                for running in [true, false] {
+                    loaded = running
+                    XCTAssertThrowsError(try agent.uninstall(), "\(folder.path) \(mode)") {
+                        XCTAssertEqual($0 as? Problem, Problem("Cannot remove \(kept.path)."))
+                    }
+                    XCTAssertFalse(loaded)
+                    try assertInstalled("\(folder.path) \(mode)", mode: mode)
                 }
-                XCTAssertFalse(loaded)
-                try assertInstalled(folder.path)
             }
+            try permit(0o700)
             // The agent that stayed is one that starts.
             try agent.start()
             XCTAssertTrue(loaded)
@@ -902,6 +917,8 @@ final class AgentTests: XCTestCase {
             let folder = file.deletingLastPathComponent().path
             XCTAssertEqual(try fm.contentsOfDirectory(atPath: folder), [file.lastPathComponent])
         }
+        // An executable that cannot be read is removed all the same.
+        try permit(0)
         try agent.uninstall()
         XCTAssertFalse(loaded)
         XCTAssertNil(try files.configuration())

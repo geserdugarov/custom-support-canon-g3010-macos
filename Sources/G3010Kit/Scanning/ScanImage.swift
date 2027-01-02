@@ -75,21 +75,27 @@ struct ScanImage {
         guard settings.color == .gray || colored else {
             throw Problem("The scanner returned an image without color for a color scan.")
         }
-        // The density that the raster states for itself, where it does. A
+        // The densities that the raster states for itself, where it does. A
         // resolution can come without a unit, as a TIFF and the Exif data of
-        // a JPEG allow. It is then the shape of a pixel, and no density.
-        // Image I/O reports its numbers as dots per inch all the same. It
-        // reports them in place of the density in the JFIF header of a JPEG
-        // as well, which has a unit of its own. The raster then states the
-        // density of its header.
+        // a JPEG or a PNG allow. It is then the shape of a pixel, and no
+        // density. Image I/O reports its numbers as dots per inch all the
+        // same, so they are left out. A JPEG can state a density in its JFIF
+        // header as well, and a PNG in its pHYs chunk, each with a unit of
+        // its own. Image I/O reports the Exif numbers in place of either,
+        // with or without a unit. A reader that goes by the header or the
+        // chunk takes the page for as large as that one says, so each
+        // density that is stated there counts beside the reported one.
         let named = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
         let unitless = named?[kCGImagePropertyTIFFResolutionUnit] as? Int == 1
-        let stated =
+        let reported =
             unitless
-            ? Self.density(of: properties[kCGImagePropertyJFIFDictionary] as? [CFString: Any])
+            ? []
             : [kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight].compactMap {
                 (properties[$0] as? NSNumber)?.doubleValue
             }
+        let stated =
+            reported + Self.density(ofHeader: properties[kCGImagePropertyJFIFDictionary] as? [CFString: Any])
+            + Self.density(ofChunk: properties[kCGImagePropertyPNGDictionary] as? [CFString: Any])
         let page = try samples(
             of: selection(in: image, density: stated), reordered: held == .differences)
         let dpi = settings.dpi
@@ -99,9 +105,10 @@ struct ScanImage {
         // neither cropped nor drawn again. Numbers without a unit would
         // pass for another density with a reader that takes them for one,
         // so a JPEG that holds any is encoded again, whatever its header
-        // states.
+        // states. So is one that states another density anywhere, which a
+        // reader of that place would go by.
         if settings.format == .jpeg, kind == .jpeg, page === image, !unitless,
-            stated == [Double(dpi), Double(dpi)]
+            reported == [Double(dpi), Double(dpi)], stated.allSatisfy({ $0 == Double(dpi) })
         {
             return bytes
         }
@@ -129,13 +136,24 @@ struct ScanImage {
     /// centimeter. With 0 the two numbers are the shape of a pixel, like a
     /// resolution without a unit, and a density has no zero. Image I/O
     /// reports no density for such a header either.
-    private static func density(of header: [CFString: Any]?) -> [Double] {
+    private static func density(ofHeader header: [CFString: Any]?) -> [Double] {
         let inches: [Int: Double] = [1: 1, 2: 2.54]
         guard let header, let unit = header[kCGImagePropertyJFIFDensityUnit] as? Int,
             let scale = inches[unit]
         else { return [] }
         let stated = [kCGImagePropertyJFIFXDensity, kCGImagePropertyJFIFYDensity].compactMap {
             (header[$0] as? NSNumber).map { $0.doubleValue * scale }
+        }
+        return stated.count == 2 && stated.allSatisfy { $0 > 0 } ? stated : []
+    }
+
+    /// The dots per inch across and down that the pHYs chunk of a PNG
+    /// states. Its unit is 1 for pixels per meter, which Image I/O reports
+    /// as they are. With 0 the two numbers are the shape of a pixel, and
+    /// Image I/O reports their ratio in place of them.
+    private static func density(ofChunk chunk: [CFString: Any]?) -> [Double] {
+        let stated = [kCGImagePropertyPNGXPixelsPerMeter, kCGImagePropertyPNGYPixelsPerMeter].compactMap {
+            (chunk?[$0] as? NSNumber).map { $0.doubleValue * 0.0254 }
         }
         return stated.count == 2 && stated.allSatisfy { $0 > 0 } ? stated : []
     }
@@ -318,6 +336,9 @@ struct ScanImage {
 
 struct ScanOutput {
     let url: URL
+    /// What the folder of the output is opened for: the search for a name
+    /// in it. A test gives what a kernel before macOS 13 makes of that.
+    var access = O_SEARCH
 
     /// Reserve a private staging file alongside the destination before any
     /// movement of the scanner. Publish only complete data, without replacing
@@ -327,7 +348,12 @@ struct ScanOutput {
     /// to another folder. The staging file is therefore reached through the
     /// folder itself, which stays open, wherever that is by then. The page
     /// still goes only to the path that was asked for, and a save that fails
-    /// leaves nothing of it in the folder that moved.
+    /// leaves nothing of it in the folder that moved. The name of the
+    /// staging file can also get to another file while the scanner moves.
+    /// That one is neither saved as the page nor removed. The staging file
+    /// itself stays open as well. A save that fails empties it through that
+    /// descriptor, wherever the file is and whether or not its name can
+    /// still be removed, and says where a file stays behind.
     func write(cancel: Cancellation = Cancellation(), _ scan: () throws -> Data) throws {
         let folder = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(
@@ -337,31 +363,64 @@ struct ScanOutput {
         guard lstat(url.path, &existing) == -1, errno == ENOENT else {
             throw Problem("Choose a new output file. Cannot create \(url.path).")
         }
-        let refused = Problem("Cannot create a file in \(folder.path).")
+        let name = ".g3010-\(UUID().uuidString).partial"
         // Names are only looked up in the folder. That takes the right to
         // search it and none to list it, like a path that leads through it.
-        let directory = open(folder.path, O_SEARCH | O_CLOEXEC)
-        guard directory >= 0 else { throw refused }
-        defer { close(directory) }
-        let partial = ".g3010-\(UUID().uuidString).partial"
+        // A kernel before macOS 13 does not know the request and opens the
+        // folder to be read, which one that only takes files refuses. The
+        // staging file is then reached by its path, which such a system
+        // cannot follow to a folder that moved.
+        let opened = open(folder.path, access | O_CLOEXEC)
+        defer { if opened >= 0 { close(opened) } }
+        let (directory, partial) =
+            opened >= 0 ? (opened, name) : (AT_FDCWD, folder.appendingPathComponent(name).path)
         let fd = openat(directory, partial, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw refused }
+        guard fd >= 0 else { throw Problem("Cannot create a file in \(folder.path).") }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        /// Whether the name of the staging file still leads to the file
+        /// that was opened under it.
+        func staged() -> Bool {
+            var (entry, file) = (stat(), stat())
+            return fstat(fd, &file) == 0 && fstatat(directory, partial, &entry, AT_SYMLINK_NOFOLLOW) == 0
+                && entry.st_dev == file.st_dev && entry.st_ino == file.st_ino
+        }
         do {
             let bytes = try scan()
             guard !bytes.isEmpty else { throw Problem("Empty scan.") }
             try handle.write(contentsOf: bytes)
             try handle.synchronize()
-            try handle.close()
             // An interrupt during a slow write must still keep the file back.
             try cancel.check()
+            // The page went to the file that was opened. Another file that
+            // has its name by now would be saved in place of it.
+            guard staged() else {
+                throw Problem("Could not save \(url.path). Its staging file was moved or replaced.")
+            }
             guard renameatx_np(directory, partial, AT_FDCWD, url.path, UInt32(RENAME_EXCL)) == 0 else {
-                throw Problem("Could not save \(url.path). \(String(cString: strerror(errno)))")
+                throw Problem("Could not save \(url.path) (\(String(cString: strerror(errno)))).")
             }
         } catch {
-            try? handle.close()
-            unlinkat(directory, partial, 0)
-            throw error
+            // A folder that gives up no name any more keeps the staging
+            // file, and a file that was moved has a name that is not known
+            // here. The page is taken out of either through the descriptor.
+            let emptied = ftruncate(fd, 0) == 0
+            var reason = "its name leads elsewhere"
+            // Another file under the name is not this one's to remove.
+            if staged() {
+                if unlinkat(directory, partial, 0) == 0 { throw error }
+                reason = String(cString: strerror(errno))
+            }
+            // A file without any name left is gone once it is closed.
+            var file = stat()
+            if fstat(fd, &file) == 0, file.st_nlink == 0 { throw error }
+            var path = [UInt8](repeating: 0, count: Int(MAXPATHLEN))
+            let place =
+                fcntl(fd, F_GETPATH, &path) == 0
+                ? String(decoding: path.prefix { $0 != 0 }, as: UTF8.self)
+                : folder.appendingPathComponent(name).path
+            throw Problem(
+                "\(error) \(emptied ? "An empty staging file" : "The scan") stays at \(place) (\(reason)).")
         }
     }
 }

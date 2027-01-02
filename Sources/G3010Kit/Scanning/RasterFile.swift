@@ -175,7 +175,9 @@ enum RasterFile {
     /// compression, and nothing here tells how many rows such data holds, so
     /// none is accepted. The directory says what the samples of a pixel stand
     /// for: 0 and 1 are gray, and the other values colors. Image I/O decodes
-    /// no TIFF that leaves that out.
+    /// no TIFF that leaves that out. The gray of 0 counts down from white,
+    /// which Image I/O follows only in rows that are not compressed. A strip
+    /// of JPEG data with that meaning is not accepted.
     private static func tiff(_ file: UnsafeRawBufferPointer) -> Samples? {
         guard file.count >= 8, file[0] == file[1], file[0] == 0x49 || file[0] == 0x4D else { return nil }
         let order = file[0] == 0x49 ? [3, 2, 1, 0] : [0, 1, 2, 3]
@@ -327,10 +329,14 @@ enum RasterFile {
             // rows that are not compressed. Image I/O reads a strip that
             // holds a fourth one beside them as a page without any color,
             // transparent all over, which it calls complete. It decodes no
-            // strip of fewer.
-            guard planes.count == 1, depths.allSatisfy({ $0 == 8 }), meaning != 6 || channels == 3 else {
-                return nil
-            }
+            // strip of fewer. A gray that counts down from white, the value
+            // 0, is one that a JPEG cannot say of itself. Image I/O decodes
+            // such a strip as it decodes any gray JPEG, counting up from
+            // black, and the page comes out as its negative. Rows that are
+            // not compressed it reads as the directory says.
+            guard planes.count == 1, depths.allSatisfy({ $0 == 8 }), meaning != 6 || channels == 3,
+                meaning != 0
+            else { return nil }
             // The directory also says how the samples are laid out, which
             // the frame of each JPEG repeats as its sampling factors. Only a
             // luminance with two color differences, the value 6, has more

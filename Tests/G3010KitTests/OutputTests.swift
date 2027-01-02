@@ -199,6 +199,34 @@ extension ScanFixtures {
         return Data(number(data.count) + checked + number(Int(crc32(0, checked, uInt(checked.count)))))
     }
 
+    /// The same PNG with the given chunks after its header, in place of any
+    /// of their types that it holds. A type without data is only left out.
+    static func png(_ file: Data, with added: [(type: String, data: [UInt8]?)]) -> Data {
+        let kept = chunks(of: file).filter { held in !added.contains { $0.type == held.type } }
+        return kept.enumerated().reduce(into: Data(file.prefix(8))) { output, held in
+            output += held.element.bytes
+            guard held.offset == 0 else { return }
+            for new in added { output += new.data.map { chunk(new.type, $0) } ?? Data() }
+        }
+    }
+
+    /// The data of a pHYs chunk: the pixels across and down in one unit,
+    /// which is 1 for a meter and 0 for none.
+    static func physical(_ x: Int, _ y: Int, unit: UInt8) -> [UInt8] {
+        [x, y].flatMap { value in (0..<4).map { UInt8(value >> (24 - 8 * $0) & 0xFF) } } + [unit]
+    }
+
+    /// The data of an eXIf chunk that holds a resolution alone: a TIFF
+    /// directory of the two numbers and their unit, which is 2 for inches,
+    /// 3 for centimeters and 1 for none, or left out.
+    static func resolution(_ x: Int, _ y: Int, unit: Int?) -> [UInt8] {
+        let file = tiff(width: 1, height: 1, littleEndian: false) { entries in
+            entries = [(282, 5, [x, 1]), (283, 5, [y, 1])] + (unit.map { [(296, 3, [$0])] } ?? [])
+        }
+        // The builder ends the file with the three samples of its one pixel.
+        return [UInt8](file.dropLast(3))
+    }
+
     /// The same PNG with other scanlines. `change` gets the image data as it
     /// inflates, and what it leaves is compressed again into one chunk.
     static func png(_ file: Data, scanlines change: (inout [UInt8]) -> Void) -> Data {
@@ -1767,9 +1795,11 @@ final class OutputTests: XCTestCase {
         // What the directory says of the samples decides which factors its
         // strips have. A luminance with two color differences, the value 6,
         // has as many samples as the directory gives, and two each way
-        // where it gives none. Red, green and blue, 2, and gray, 0 or 1,
-        // come one for one, whatever the directory gives. Image I/O decodes
-        // a strip with other factors as black, in a page it calls complete.
+        // where it gives none. Red, green and blue, 2, and gray, 1, come
+        // one for one, whatever the directory gives. Image I/O decodes a
+        // strip with other factors as black, in a page it calls complete.
+        // The gray that counts down from white, 0, is not taken in a strip
+        // of any factors.
         let cases: [(photometric: Int, given: [Int]?, factors: [UInt8], whole: Bool)] = [
             (6, [2, 2], [0x22, 0x11, 0x11], true), (6, nil, [0x22, 0x11, 0x11], true),
             (6, [2, 1], [0x21, 0x11, 0x11], true), (6, [1, 2], [0x12, 0x11, 0x11], true),
@@ -1782,7 +1812,7 @@ final class OutputTests: XCTestCase {
             (2, nil, [0x11, 0x11, 0x11], true), (2, [2, 2], [0x11, 0x11, 0x11], true),
             (2, nil, [0x22, 0x11, 0x11], false), (2, [2, 2], [0x22, 0x11, 0x11], false),
             (2, nil, [0x21, 0x11, 0x11], false), (2, [1, 2], [0x12, 0x11, 0x11], false),
-            (1, nil, [0x11], true), (0, nil, [0x11], true), (1, [2, 2], [0x11], true),
+            (1, nil, [0x11], true), (0, nil, [0x11], false), (1, [2, 2], [0x11], true),
             (1, nil, [0x22], false), (1, [2, 2], [0x22], false), (1, nil, [0x21], false),
             (0, nil, [0x12], false),
         ]
@@ -1811,6 +1841,45 @@ final class OutputTests: XCTestCase {
             jpeg: ScanFixtures.flatJPEG(width: 64, height: 48, sampling: [0x11, 0x11, 0x11]),
             photometric: 6)
         try assertConversion(false, of: even, 64, 48, "no factors in the directory")
+    }
+
+    func testGrayJPEGStripsThatCountDownFromWhiteAreNotTaken() throws {
+        // The directory of a TIFF says which end of its gray is white: the
+        // samples count up from black, the value 1, or down from white, 0.
+        // A JPEG has no word for that, and Image I/O decodes a strip of one
+        // as it decodes any gray JPEG, counting up from black. A light page
+        // that counts down from white is a dark one, and would come out
+        // light. Rows that are not compressed it reads as the directory
+        // says. The page here has the level 240 in every sample.
+        let light = ScanFixtures.flatJPEG(width: 64, height: 48, sampling: [0x11], first: [56])
+        XCTAssertTrue(RasterFile.isWhole(light, as: .jpeg))
+        let plain = [UInt8](repeating: 240, count: 64 * 48)
+        for (photometric, level) in [(1, 240), (0, 15)] {
+            let strip = try ScanFixtures.tiff(
+                width: 64, height: 48, jpeg: light, photometric: photometric, samples: 1)
+            let rows = ScanFixtures.tiff(width: 64, height: 48, littleEndian: true, data: [plain]) {
+                entries in
+                let changes = [258: [8], 262: [photometric], 277: [1]]
+                for index in entries.indices {
+                    if let values = changes[entries[index].tag] { entries[index].values = values }
+                }
+            }
+            XCTAssertEqual(RasterFile.isWhole(strip, as: .tiff), photometric == 1)
+            XCTAssertEqual(RasterFile.samples(of: rows, as: .tiff), .gray)
+            for format in ScanFormat.allCases {
+                let note = "\(photometric) \(format)"
+                let target = try ScanFixtures.settings(64, 48, color: .gray, format: format)
+                // The strip that counts down from white is no page.
+                let packed = try? ScanImage.convert(strip, settings: target)
+                XCTAssertEqual(packed != nil, photometric == 1, note)
+                let pages = try [ScanImage.convert(rows, settings: target)] + [packed].compactMap { $0 }
+                for page in pages {
+                    for pixel in try corners(of: page, as: format).pixels {
+                        XCTAssertEqual(pixel[0], level, accuracy: 4, note)
+                    }
+                }
+            }
+        }
     }
 
     func testJPEGStripsOfALuminanceWithColorDifferencesHoldThreeSamples() throws {
@@ -2815,6 +2884,195 @@ final class OutputTests: XCTestCase {
         XCTAssertNotEqual(named?[kCGImagePropertyTIFFResolutionUnit] as? Int, 1)
     }
 
+    func testDensityOfAJFIFHeaderStandsBesideThatOfTheExifData() throws {
+        // A one inch square at 300 dpi, in the whole media of 600 × 600
+        // pixels, which are also the square itself at 600 dpi. Where the
+        // Exif data of a JPEG and its JFIF header both state a density with
+        // a unit, Image I/O reports that of the Exif data alone. A reader
+        // that goes by the header takes the page for as large as that one
+        // says.
+        let region = ScanRegion(width: 300, height: 300)
+        let settings = try ScanSettings(format: .png, region: region)
+        let ticket = try region.wsd(on: Platen(width: 8500, height: 11680))
+        func size(of reply: Data) throws -> [Int] {
+            let page = try ScanImage(bytes: reply, settings: settings, regionInMils: ticket).convert()
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(page as CFData, nil))
+            let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            return [image.width, image.height]
+        }
+        func stating(_ unit: UInt8, _ x: Int, _ y: Int, in file: Data) throws -> Data {
+            try XCTUnwrap(ScanFixtures.header(file, unit: unit, x, y), "Image I/O wrote no JFIF header here.")
+        }
+        func properties(of file: Data) throws -> [CFString: Any] {
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(file as CFData, nil))
+            return try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        }
+        func encoded(_ side: Int, dpi: Int) throws -> Data {
+            let density: [CFString: Any] = [kCGImagePropertyDPIWidth: dpi, kCGImagePropertyDPIHeight: dpi]
+            let file = try ScanFixtures.encoded(
+                ScanFixtures.sample(width: side, height: side), as: .jpeg, density)
+            // The Exif data states the density in inches.
+            let named = try properties(of: file)[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+            XCTAssertEqual(named?[kCGImagePropertyTIFFResolutionUnit] as? Int, 2)
+            XCTAssertEqual(named?[kCGImagePropertyTIFFXResolution] as? Int, dpi)
+            return file
+        }
+        let media = try encoded(600, dpi: 300)
+        XCTAssertEqual(try size(of: media), [300, 300])
+        // Image I/O still reports the density of the Exif data behind a
+        // header of 600 dots per inch.
+        let reported = try properties(of: stating(1, 600, 600, in: media))
+        XCTAssertEqual(reported[kCGImagePropertyDPIWidth] as? Int, 300)
+        XCTAssertEqual(reported[kCGImagePropertyDPIHeight] as? Int, 300)
+        // Another density in the header is that of another page.
+        let other: [(UInt8, Int, Int)] = [
+            (1, 600, 600), (2, 236, 236), (1, 600, 300), (1, 300, 600), (1, 150, 150), (1, 72, 72),
+        ]
+        for (unit, x, y) in other {
+            XCTAssertThrowsError(try size(of: stating(unit, x, y, in: media)), "\(unit) \(x) : \(y)") {
+                XCTAssertTrue("\($0)".contains("dpi instead of the requested 300 dpi"), "\($0)")
+            }
+        }
+        XCTAssertThrowsError(try size(of: stating(1, 600, 600, in: media))) {
+            XCTAssertTrue("\($0)".contains("at 600 dpi instead of the requested 300 dpi"), "\($0)")
+        }
+        // A header that states the requested density, or none, leaves the
+        // raster as whole media.
+        let same: [(UInt8, Int, Int)] = [
+            (1, 300, 300), (2, 118, 118), (0, 600, 600), (0, 2, 1), (1, 0, 0), (1, 600, 0), (3, 600, 600),
+        ]
+        for (unit, x, y) in same {
+            XCTAssertEqual(try size(of: stating(unit, x, y, in: media)), [300, 300], "\(unit) \(x) : \(y)")
+        }
+        // The Exif data counts beside a header of the requested density.
+        XCTAssertThrowsError(try size(of: stating(1, 300, 300, in: encoded(600, dpi: 600)))) {
+            XCTAssertTrue("\($0)".contains("at 600 dpi instead of the requested 300 dpi"), "\($0)")
+        }
+
+        // A JPEG of the page itself passes through as it came only where
+        // every density that it states is the requested one. Behind another
+        // one in its header it is encoded again, with one density.
+        let target = try ScanSettings(format: .jpeg, region: region)
+        let jpeg = try encoded(300, dpi: 300)
+        XCTAssertEqual(try ScanImage.convert(jpeg, settings: target), jpeg)
+        for (unit, x, y) in [(1, 300, 300), (0, 300, 300), (0, 1, 1)] as [(UInt8, Int, Int)] {
+            let agreed = try stating(unit, x, y, in: jpeg)
+            XCTAssertEqual(try ScanImage.convert(agreed, settings: target), agreed, "\(unit) \(x) : \(y)")
+        }
+        // Dots per centimeter round the requested density, and do not state it.
+        for (unit, x, y) in other + [(2, 118, 118)] {
+            let mixed = try stating(unit, x, y, in: jpeg)
+            let page = try ScanImage.convert(mixed, settings: target)
+            XCTAssertNotEqual(page, mixed, "\(unit) \(x) : \(y)")
+            let stated = try properties(of: page)
+            XCTAssertEqual(stated[kCGImagePropertyDPIWidth] as? Int, 300)
+            XCTAssertEqual(stated[kCGImagePropertyDPIHeight] as? Int, 300)
+            // What came out states nothing else, and is kept as it is.
+            XCTAssertEqual(try ScanImage.convert(page, settings: target), page, "\(unit) \(x) : \(y)")
+        }
+    }
+
+    func testDensityOfAPNGChunkStandsBesideThatOfItsExifData() throws {
+        // A one inch square at 300 dpi, in the whole media of 600 × 600
+        // pixels, which are also the square itself at 600 dpi. A PNG states
+        // its density in a pHYs chunk, as pixels for a meter: 23622 are 600
+        // dots per inch, and 11811 are 300. It can hold Exif data with a
+        // resolution as well. Image I/O reports the numbers of the Exif
+        // data for both, also where those have no unit. A chunk that states
+        // 600 dots per inch is then not among what it reports as the
+        // density, and the top left quarter of the raster would pass for
+        // the page.
+        let region = ScanRegion(width: 300, height: 300)
+        let settings = try ScanSettings(format: .png, region: region)
+        let ticket = try region.wsd(on: Platen(width: 8500, height: 11680))
+        func size(of reply: Data) throws -> [Int] {
+            let page = try ScanImage(bytes: reply, settings: settings, regionInMils: ticket).convert()
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(page as CFData, nil))
+            let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            return [image.width, image.height]
+        }
+        let media = try ScanFixtures.sample(width: 600, height: 600)
+        /// The media with a chunk of pixels in a unit, and with Exif data
+        /// of a resolution in a unit, where it has either.
+        func stating(_ chunk: (Int, Int, UInt8)?, exif: (Int, Int, Int?)?, in file: Data? = nil) -> Data {
+            ScanFixtures.png(
+                file ?? media,
+                with: [
+                    ("pHYs", chunk.map { ScanFixtures.physical($0.0, $0.1, unit: $0.2) }),
+                    ("eXIf", exif.map { ScanFixtures.resolution($0.0, $0.1, unit: $0.2) }),
+                ])
+        }
+        func assertOther(_ reply: Data, _ note: String, dpi: Int? = nil, line: UInt = #line) {
+            XCTAssertThrowsError(try size(of: reply), note, line: line) {
+                let expected = "\(dpi.map { "at \($0) " } ?? "")dpi instead of the requested 300 dpi"
+                XCTAssertTrue("\($0)".contains(expected), "\(note): \($0)", line: line)
+            }
+        }
+        // Image I/O reports the Exif numbers without a unit, and the chunk
+        // beside them.
+        let loose = stating((23622, 23622, 1), exif: (1, 1, 1))
+        XCTAssertTrue(RasterFile.isWhole(loose, as: .png))
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(loose as CFData, nil))
+        let reported = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        let named = reported[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        XCTAssertEqual(named?[kCGImagePropertyTIFFResolutionUnit] as? Int, 1, "Image I/O read no Exif data.")
+        XCTAssertEqual(reported[kCGImagePropertyDPIWidth] as? Int, 1)
+
+        let shapes: [(Int, Int, Int?)] = [(1, 1, 1), (300, 300, 1), (600, 600, 1), (2, 1, 1)]
+        for shape in shapes {
+            // Another density than the requested one is that of another page.
+            let other = [(23622, 23622), (23622, 11811), (11811, 23622), (5906, 5906), (2835, 2835), (1, 1)]
+            for (x, y) in other {
+                assertOther(stating((x, y, 1), exif: shape), "\(x) : \(y) behind \(shape)")
+            }
+            assertOther(stating((23622, 23622, 1), exif: shape), "\(shape)", dpi: 600)
+            // The requested density leaves the raster as whole media. So
+            // does a chunk that states none: numbers without a unit, and a
+            // density of zero. So does Exif data without a chunk.
+            let same: [(Int, Int, UInt8)?] = [
+                (11811, 11811, 1), (23622, 23622, 0), (1, 1, 0), (2, 1, 0), (0, 0, 1), (23622, 0, 1), nil,
+            ]
+            for chunk in same {
+                XCTAssertEqual(
+                    try size(of: stating(chunk, exif: shape)), [300, 300], "\(String(describing: chunk))")
+            }
+        }
+        // Exif data that states a density in inches or centimeters counts
+        // beside the chunk, and each of the two has to be the requested one.
+        for exif in [(300, 300, 2), (300, 300, nil), (118, 118, 3)] as [(Int, Int, Int?)] {
+            XCTAssertEqual(try size(of: stating((11811, 11811, 1), exif: exif)), [300, 300], "\(exif)")
+            XCTAssertEqual(try size(of: stating((23622, 23622, 0), exif: exif)), [300, 300], "\(exif)")
+            XCTAssertEqual(try size(of: stating(nil, exif: exif)), [300, 300], "\(exif)")
+            assertOther(stating((23622, 23622, 1), exif: exif), "\(exif)", dpi: 600)
+        }
+        for exif in [(600, 600, 2), (600, 600, nil), (236, 236, 3)] as [(Int, Int, Int?)] {
+            for chunk in [(11811, 11811, 1), (23622, 23622, 1), (1, 1, 0), nil] as [(Int, Int, UInt8)?] {
+                assertOther(stating(chunk, exif: exif), "\(exif) \(String(describing: chunk))")
+            }
+        }
+        // The chunk is all that a PNG without Exif data states.
+        XCTAssertEqual(try size(of: stating(nil, exif: nil)), [300, 300])
+        XCTAssertEqual(try size(of: stating((11811, 11811, 1), exif: nil)), [300, 300])
+        XCTAssertEqual(try size(of: stating((23622, 23622, 0), exif: nil)), [300, 300])
+        assertOther(stating((23622, 23622, 1), exif: nil), "chunk alone", dpi: 600)
+
+        // A reply of the page's own size is the page, whatever it states,
+        // and comes out with the requested density in both places.
+        let own = try ScanFixtures.sample(width: 300, height: 300)
+        let frame = ScanImage(
+            bytes: stating((23622, 23622, 1), exif: (1, 1, 1), in: own), settings: settings,
+            regionInMils: ticket)
+        let page = try frame.convert()
+        XCTAssertEqual(try size(of: page), [300, 300])
+        let output = try XCTUnwrap(CGImageSourceCreateWithData(page as CFData, nil))
+        let stated = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(output, 0, nil) as? [CFString: Any])
+        XCTAssertEqual(stated[kCGImagePropertyDPIWidth] as? Int, 300)
+        let chunk = stated[kCGImagePropertyPNGDictionary] as? [CFString: Any]
+        XCTAssertEqual(chunk?[kCGImagePropertyPNGXPixelsPerMeter] as? Int, 11811)
+        let tags = stated[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        XCTAssertNotEqual(tags?[kCGImagePropertyTIFFResolutionUnit] as? Int, 1)
+    }
+
     func testTurnedOrMirroredRasterIsRejectedForEveryOutput() throws {
         let sample = try ScanFixtures.sample()
         let density: [CFString: Any] = [kCGImagePropertyDPIWidth: 300, kCGImagePropertyDPIHeight: 300]
@@ -3014,12 +3272,134 @@ final class OutputTests: XCTestCase {
             try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
             try? fm.removeItem(at: folder)
         }
-        try fm.setAttributes([.posixPermissions: 0o300], ofItemAtPath: folder.path)
+        // A kernel before macOS 13 takes the request to search a folder for
+        // one to read it, which this folder refuses. The staging file is
+        // then reached by its path.
+        for access in [O_SEARCH, O_RDONLY | O_DIRECTORY] {
+            try fm.setAttributes([.posixPermissions: 0o300], ofItemAtPath: folder.path)
+            let searched = open(folder.path, access | O_CLOEXEC)
+            XCTAssertEqual(searched < 0, access != O_SEARCH)
+            if searched >= 0 { close(searched) }
+            let output = ScanOutput(url: folder.appendingPathComponent("A page.jpg"), access: access)
+            XCTAssertThrowsError(try output.write { throw Problem("aborted") }) {
+                XCTAssertEqual($0 as? Problem, Problem("aborted"))
+            }
+            try output.write { Data("page".utf8) }
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: folder.path), ["A page.jpg"])
+            XCTAssertEqual(try Data(contentsOf: output.url), Data("page".utf8))
+            try fm.removeItem(at: output.url)
+        }
+    }
+
+    func testOnlyTheFileThatWasStagedIsSavedOrRemoved() throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: folder) }
+        let aside = folder.appendingPathComponent("Aside")
+        let (page, other) = (Data("page".utf8), Data("other".utf8))
+        /// The staging file gets another name while the scanner moves, or
+        /// is removed. Another file can take its name.
+        func exchange(removed: Bool = false, replaced: Bool) throws -> URL {
+            let names = try fm.contentsOfDirectory(atPath: folder.path)
+            XCTAssertEqual(names.count, 1)
+            let staged = folder.appendingPathComponent(names[0])
+            if removed { try fm.removeItem(at: staged) } else { try fm.moveItem(at: staged, to: aside) }
+            if replaced { try other.write(to: staged) }
+            return staged
+        }
+        // The folder is reached through itself or by its path.
+        for access in [O_SEARCH, O_WRONLY] {
+            let output = ScanOutput(url: folder.appendingPathComponent("A page.jpg"), access: access)
+            for replaced in [true, false] {
+                // The page went to the file that has another name by now.
+                // Neither the file that took its name nor nothing is saved,
+                // and the page does not stay where nothing looks for it.
+                var staged: URL?
+                let note = "\(access) \(replaced)"
+                XCTAssertThrowsError(
+                    try output.write {
+                        staged = try exchange(replaced: replaced)
+                        return page
+                    }, note
+                ) {
+                    XCTAssertTrue(
+                        "\($0)".hasPrefix("Could not save \(output.url.path). Its staging"), "\($0)")
+                    XCTAssertTrue("\($0)".contains("An empty staging file stays at "), "\($0)")
+                    XCTAssertTrue("\($0)".hasSuffix("/Aside (its name leads elsewhere)."), "\($0)")
+                }
+                XCTAssertFalse(fm.fileExists(atPath: output.url.path), note)
+                XCTAssertEqual(try Data(contentsOf: aside), Data(), note)
+                // The file that took the name is not removed either, also
+                // where the scan itself fails.
+                let name = try XCTUnwrap(staged)
+                XCTAssertEqual(try? Data(contentsOf: name), replaced ? other : nil, note)
+                try fm.removeItem(at: aside)
+                try? fm.removeItem(at: name)
+                XCTAssertThrowsError(
+                    try output.write {
+                        staged = try exchange(replaced: replaced)
+                        throw Problem("aborted")
+                    }, note
+                ) {
+                    XCTAssertTrue("\($0)".hasPrefix("aborted An empty staging file stays at "), "\($0)")
+                    XCTAssertTrue("\($0)".hasSuffix("/Aside (its name leads elsewhere)."), "\($0)")
+                }
+                XCTAssertEqual(try? Data(contentsOf: XCTUnwrap(staged)), replaced ? other : nil, note)
+                try fm.removeItem(at: aside)
+                try? fm.removeItem(at: XCTUnwrap(staged))
+                // A staging file that was removed leaves nothing to say.
+                XCTAssertThrowsError(
+                    try output.write {
+                        staged = try exchange(removed: true, replaced: replaced)
+                        return page
+                    }, note
+                ) {
+                    let expected =
+                        "Could not save \(output.url.path). Its staging file was moved or replaced."
+                    XCTAssertEqual($0 as? Problem, Problem(expected))
+                }
+                XCTAssertEqual(try? Data(contentsOf: XCTUnwrap(staged)), replaced ? other : nil, note)
+                try? fm.removeItem(at: XCTUnwrap(staged))
+                XCTAssertEqual(try fm.contentsOfDirectory(atPath: folder.path), [], note)
+            }
+        }
+    }
+
+    func testPageDoesNotStayInAStagingFileThatCannotBeRemoved() throws {
+        // A folder that loses the right to write to it while the scanner
+        // moves gives up no name: the page is not saved, and its staging
+        // file is not removed. That file is still open, and takes the whole
+        // page. It is emptied, and the failure says where it stays.
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            try? fm.removeItem(at: folder)
+        }
         let output = ScanOutput(url: folder.appendingPathComponent("A page.jpg"))
-        XCTAssertThrowsError(try output.write { throw Problem("aborted") })
-        try output.write { Data("page".utf8) }
-        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
-        XCTAssertEqual(try fm.contentsOfDirectory(atPath: folder.path), ["A page.jpg"])
-        XCTAssertEqual(try Data(contentsOf: output.url), Data("page".utf8))
+        let denied = String(cString: strerror(EACCES))
+        for saved in [true, false] {
+            XCTAssertThrowsError(
+                try output.write {
+                    try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+                    if saved { return Data("page".utf8) }
+                    throw Problem("aborted")
+                }
+            ) {
+                let failure = saved ? "Could not save \(output.url.path) (\(denied))." : "aborted"
+                XCTAssertTrue("\($0)".hasPrefix("\(failure) An empty staging file stays at "), "\($0)")
+                XCTAssertTrue("\($0)".hasSuffix(".partial (\(denied))."), "\($0)")
+            }
+            let names = try fm.contentsOfDirectory(atPath: folder.path)
+            XCTAssertEqual(names.count, 1)
+            XCTAssertTrue(names[0].hasPrefix(".g3010-") && names[0].hasSuffix(".partial"), names[0])
+            let left = folder.appendingPathComponent(names[0])
+            XCTAssertEqual(try Data(contentsOf: left), Data())
+            XCTAssertEqual(try fm.attributesOfItem(atPath: left.path)[.posixPermissions] as? Int, 0o600)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            try fm.removeItem(at: left)
+        }
     }
 }

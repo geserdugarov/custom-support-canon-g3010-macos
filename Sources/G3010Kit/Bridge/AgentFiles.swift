@@ -106,21 +106,24 @@ struct AgentFiles {
     /// changes nothing and can fail for the reason that the installation did.
     /// The definition starts its program at every login and keeps it
     /// running, so it is not left behind without one. Where both files are
-    /// to go and the definition cannot be removed, the program that was
-    /// removed before it is put back, and the agent is as it was installed.
+    /// to go, the program only gets another name in its folder until the
+    /// definition is gone. That takes the right to remove it and none to
+    /// read it. Where the definition cannot be removed, the program gets
+    /// its name back, and the agent is as it was installed.
     func restore(_ bridge: Bridge?, executable: Data?, only parts: Set<Part> = Set(Part.allCases)) throws {
-        let both = bridge == nil && executable == nil && parts.isSuperset(of: Part.allCases)
-        // A program that cannot be read is removed all the same.
-        let program = both ? try? backupBinary() : nil
-        if parts.contains(.binary) { try put(executable, at: binary, mode: 0o700) }
-        do {
-            if parts.contains(.plist) { try put(bridge.map(encoded), at: plist, mode: 0o600) }
-        } catch let failure {
-            guard let program else { throw failure }
-            do { try replace(binary, data: program, mode: 0o700) } catch {
-                throw Problem("\(failure) Could not put back \(binary.path) either (\(error)).")
+        if bridge == nil, executable == nil, parts.isSuperset(of: Part.allCases) {
+            let aside = support.appendingPathComponent(".g3010-\(UUID().uuidString)")
+            let held = try exists(binary)
+            if held, rename(binary.path, aside.path) != 0 { throw Problem("Cannot remove \(binary.path).") }
+            do { try remove(plist) } catch let failure {
+                guard held, rename(aside.path, binary.path) != 0 else { throw failure }
+                let reason = String(cString: strerror(errno))
+                throw Problem("\(failure) Could not put back \(binary.path) either (\(reason)).")
             }
-            throw failure
+            if held, unlink(aside.path) != 0 { throw Problem("Cannot remove \(aside.path).") }
+        } else {
+            if parts.contains(.binary) { try put(executable, at: binary, mode: 0o700) }
+            if parts.contains(.plist) { try put(bridge.map(encoded), at: plist, mode: 0o600) }
         }
         if executable == nil { rmdir(support.path) }  // Only succeeds on an empty directory.
     }
