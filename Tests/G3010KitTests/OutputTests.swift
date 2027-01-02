@@ -484,6 +484,36 @@ extension ScanFixtures {
         bytes.replaceSubrange(13..<18, with: [unit] + [x, y].flatMap { [UInt8($0 >> 8), UInt8($0 & 0xFF)] })
         return Data(bytes)
     }
+
+    /// The segments of a JPEG ahead of its first scan, each with its marker
+    /// and all of its bytes from the marker on, and the rest of the file
+    /// from the header of that scan through the end of the image.
+    static func segments(of jpeg: Data) -> (ahead: [(marker: UInt8, bytes: Data)], rest: Data) {
+        let bytes = [UInt8](jpeg)
+        var (ahead, at): ([(marker: UInt8, bytes: Data)], Int) = ([], 2)
+        while at + 4 <= bytes.count, bytes[at] == 0xFF, bytes[at + 1] != 0xDA {
+            let end = at + 2 + (Int(bytes[at + 2]) << 8 | Int(bytes[at + 3]))
+            ahead.append((bytes[at + 1], Data(bytes[at..<end])))
+            at = end
+        }
+        return (ahead, Data(bytes[at...]))
+    }
+
+    /// A whole segment of a JPEG with the given marker and data.
+    static func segment(_ marker: UInt8, _ data: [UInt8]) -> Data {
+        Data([0xFF, marker, UInt8((data.count + 2) >> 8), UInt8((data.count + 2) & 0xFF)] + data)
+    }
+
+    /// The data of a JFIF header: its name and version, a unit, 1 for dots
+    /// per inch, 2 for dots per centimeter and 0 for none, the numbers
+    /// across and down, and the size of a thumbnail, which it has none of.
+    static func jfif(unit: UInt8, _ x: Int, _ y: Int) -> [UInt8] {
+        Array("JFIF\0".utf8) + [1, 1, unit] + [x, y].flatMap { [UInt8($0 >> 8), UInt8($0 & 0xFF)] } + [0, 0]
+    }
+
+    /// The data of a segment of Exif data that holds a resolution alone,
+    /// in dots per inch.
+    static func exif(_ dpi: Int) -> [UInt8] { Array("Exif\0\0".utf8) + resolution(dpi, dpi, unit: 2) }
 }
 
 final class OutputTests: XCTestCase {
@@ -3353,6 +3383,166 @@ final class OutputTests: XCTestCase {
             try ScanImage(bytes: Data(late), settings: settings, regionInMils: ticket).convert())
     }
 
+    func testDensityOfAJPEGIsStatedOnceAheadOfItsImageData() throws {
+        // A one inch square at 300 dpi, in the whole media of 600 × 600
+        // pixels, which are also the square itself at 600 dpi. A JPEG has
+        // one JFIF header at most and Exif data in one segment at most,
+        // ahead of its image data. Image I/O reads either of them wherever
+        // it stands before the first scan, neither after it, and only the
+        // first of two. A segment of 600 dots per inch that it does not
+        // read is not among what it reports, and the top left quarter of
+        // the raster would pass for the page.
+        let region = ScanRegion(width: 300, height: 300)
+        let settings = try ScanSettings(format: .png, region: region)
+        let ticket = try region.wsd(on: Platen(width: 8500, height: 11680))
+        /// The segments of a JPEG that no application added, and the rest
+        /// of it without the marker that ends the image.
+        func parts(of jpeg: Data) -> (ahead: [Data], scan: Data) {
+            let held = ScanFixtures.segments(of: jpeg)
+            XCTAssertEqual(held.rest.suffix(2), Data([0xFF, 0xD9]))
+            let plain = held.ahead.filter { !(0xE0...0xEF).contains($0.marker) }
+            return (plain.map(\.bytes), held.rest.dropLast(2))
+        }
+        let media = parts(
+            of: try ScanFixtures.encoded(ScanFixtures.sample(width: 600, height: 600), as: .jpeg))
+        /// A JPEG with further segments at its start, between its tables
+        /// and its scan, and after its image data.
+        func file(
+            _ early: [Data], last: [Data] = [], late: [Data] = [], of held: (ahead: [Data], scan: Data)? = nil
+        ) -> Data {
+            let held = held ?? media
+            let ahead = (early + held.ahead + last).reduce(Data([0xFF, 0xD8])) { $0 + $1 }
+            return late.reduce(ahead + held.scan) { $0 + $1 } + Data([0xFF, 0xD9])
+        }
+        /// A segment of each kind that states so many dots per inch.
+        func stating(_ dpi: Int) -> [(kind: String, segment: Data)] {
+            [
+                ("JFIF", ScanFixtures.segment(0xE0, ScanFixtures.jfif(unit: 1, dpi, dpi))),
+                ("Exif", ScanFixtures.segment(0xE1, ScanFixtures.exif(dpi))),
+            ]
+        }
+        /// The dots per inch that Image I/O reports for a file, if any.
+        func reported(_ file: Data) throws -> Int? {
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(file as CFData, nil))
+            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            return (properties?[kCGImagePropertyDPIWidth] as? NSNumber).map { Int($0.doubleValue.rounded()) }
+        }
+        func size(of reply: Data) throws -> [Int] {
+            let page = try ScanImage(bytes: reply, settings: settings, regionInMils: ticket).convert()
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(page as CFData, nil))
+            let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            return [image.width, image.height]
+        }
+        func assertRefused(_ reply: Data, _ note: String, line: UInt = #line) {
+            XCTAssertFalse(RasterFile.isWhole(reply, as: .jpeg), note, line: line)
+            XCTAssertThrowsError(try size(of: reply), note, line: line) {
+                XCTAssertTrue(
+                    "\($0)".contains("incomplete or unsupported image"), "\(note): \($0)", line: line)
+            }
+        }
+        // The media states no density by itself.
+        XCTAssertNil(try reported(file([])))
+        XCTAssertEqual(try size(of: file([])), [300, 300])
+        let (same, other) = (stating(300), stating(600))
+        for index in same.indices {
+            let kind = same[index].kind
+            // Ahead of the image data the density is read, and counts, at
+            // the start of the file and behind its tables and its frame.
+            for place in ["first", "last"] {
+                func placed(_ segment: Data) -> Data {
+                    place == "first" ? file([segment]) : file([], last: [segment])
+                }
+                let note = "\(kind) \(place)"
+                XCTAssertEqual(try reported(placed(same[index].segment)), 300, note)
+                XCTAssertEqual(try size(of: placed(same[index].segment)), [300, 300], note)
+                XCTAssertEqual(try reported(placed(other[index].segment)), 600, note)
+                XCTAssertThrowsError(try size(of: placed(other[index].segment)), note) {
+                    XCTAssertTrue("\($0)".contains("at 600 dpi instead of the requested 300 dpi"), "\($0)")
+                }
+            }
+            // After it Image I/O reports none, whatever the segment states.
+            for late in [other, same] {
+                let reply = file([], late: [late[index].segment])
+                XCTAssertNil(try reported(reply), kind)
+                assertRefused(reply, "\(kind) after the image data")
+            }
+            // Of two it reports the first, wherever the second one stands.
+            let twice = file([same[index].segment, other[index].segment])
+            XCTAssertEqual(try reported(twice), 300, kind)
+            assertRefused(twice, "\(kind) twice")
+            assertRefused(file([same[index].segment, same[index].segment]), "\(kind) twice the same")
+            let apart = file([same[index].segment], last: [other[index].segment])
+            XCTAssertEqual(try reported(apart), 300, kind)
+            assertRefused(apart, "\(kind) before and behind the tables")
+            let split = file([same[index].segment], late: [other[index].segment])
+            XCTAssertEqual(try reported(split), 300, kind)
+            assertRefused(split, "\(kind) before and after")
+            // The other kind can still stand beside it, in either order.
+            let both = file([same[index].segment, same[1 - index].segment])
+            XCTAssertEqual(try size(of: both), [300, 300], kind)
+            XCTAssertThrowsError(try size(of: file([same[index].segment, other[1 - index].segment])), kind) {
+                XCTAssertTrue("\($0)".contains("at 600 dpi instead of the requested 300 dpi"), "\($0)")
+            }
+            assertRefused(
+                file([same[index].segment], late: [other[1 - index].segment]),
+                "\(kind) ahead of the other kind")
+        }
+        // A segment that states no density is at home anywhere, as often as
+        // it comes: a comment, and what an application adds besides. The
+        // name of a header or of Exif data in another kind of segment is
+        // neither of them, and Image I/O reads no density there.
+        let comment = ScanFixtures.segment(0xFE, Array("Flatbed".utf8))
+        let profile = ScanFixtures.segment(0xE2, Array("ICC_PROFILE\0".utf8) + [1, 1])
+        let extension0 = ScanFixtures.segment(0xE0, Array("JFXX\0".utf8) + [0x13, 0, 0])
+        let named = [
+            ScanFixtures.segment(0xE1, ScanFixtures.jfif(unit: 1, 600, 600)),
+            ScanFixtures.segment(0xE2, ScanFixtures.exif(600)),
+            ScanFixtures.segment(0xE0, ScanFixtures.exif(600)),
+        ]
+        let padded = file(
+            [same[0].segment, extension0, comment, comment] + named, last: [profile, profile] + named,
+            late: [comment, profile] + named)
+        XCTAssertEqual(try reported(padded), 300)
+        XCTAssertTrue(RasterFile.isWhole(padded, as: .jpeg))
+        XCTAssertEqual(try size(of: padded), [300, 300])
+
+        // A reply of the page's own size is held to the same, also where it
+        // would be saved as it came.
+        let target = try ScanSettings(format: .jpeg, region: region)
+        let density: [CFString: Any] = [kCGImagePropertyDPIWidth: 300, kCGImagePropertyDPIHeight: 300]
+        let jpeg = try ScanFixtures.encoded(ScanFixtures.sample(width: 300, height: 300), as: .jpeg, density)
+        let own = parts(of: jpeg)
+        let single = file([same[0].segment, same[1].segment], of: own)
+        XCTAssertEqual(try ScanImage.convert(single, settings: target), single)
+        let doubled: [(String, Data)] = [
+            ("a second header", file([same[0].segment, other[0].segment], of: own)),
+            ("second Exif data", file([same[0].segment, same[1].segment, other[1].segment], of: own)),
+            ("a late header", file([same[0].segment], late: [other[0].segment], of: own)),
+            ("late Exif data", file([same[1].segment], late: [other[1].segment], of: own)),
+        ]
+        for (note, reply) in doubled {
+            XCTAssertEqual(try reported(reply), 300, note)
+            XCTAssertFalse(RasterFile.isWhole(reply, as: .jpeg), note)
+            for format in ScanFormat.allCases {
+                let settings = try ScanSettings(format: format, region: region)
+                XCTAssertThrowsError(try ScanImage.convert(reply, settings: settings), "\(note) \(format)") {
+                    XCTAssertTrue("\($0)".contains("incomplete or unsupported image"), "\(note): \($0)")
+                }
+            }
+        }
+
+        // The strip of a TIFF is a JPEG of its own, and is held to the same.
+        let strip = parts(of: ScanFixtures.flatJPEG(width: 64, height: 48, sampling: [0x11, 0x11, 0x11]))
+        func page(_ strip: Data) throws -> Data {
+            try ScanFixtures.tiff(width: 64, height: 48, jpeg: strip, photometric: 6, subsampling: [1, 1])
+        }
+        XCTAssertNotNil(RasterFile.samples(of: try page(file([same[0].segment], of: strip)), as: .tiff))
+        XCTAssertNil(
+            RasterFile.samples(of: try page(file([same[0].segment, other[0].segment], of: strip)), as: .tiff))
+        XCTAssertNil(
+            RasterFile.samples(of: try page(file([], late: [other[1].segment], of: strip)), as: .tiff))
+    }
+
     func testDensityInDotsPerCentimeterCountsAsItIsStated() throws {
         // A one inch square at 300 dpi, in the whole media of 600 × 600
         // pixels. A TIFF and the Exif data of a JPEG or a PNG can state
@@ -3853,6 +4043,242 @@ final class OutputTests: XCTestCase {
             XCTAssertEqual(try fm.attributesOfItem(atPath: left.path)[.posixPermissions] as? Int, 0o600)
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
             try fm.removeItem(at: left)
+        }
+    }
+
+    func testOnlyAStagingFileThatHoldsThePageAloneIsSaved() throws {
+        // Writing a large page to the disk takes its time, and something
+        // else can write to the staging file meanwhile. The file was empty
+        // when the page went to it and is still the one that was opened,
+        // so neither tells. It would be saved with that data after the
+        // page or in it, and a save that fails would empty it. The file is
+        // therefore read again: it is saved only as the page alone, and
+        // emptied only where it holds nothing else.
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: folder) }
+        // Eight megabytes, which are read back in several parts.
+        var page = Data(count: 8 << 20)
+        page.withUnsafeMutableBytes { bytes in
+            var state: UInt32 = 2027
+            for index in bytes.indices {
+                state = state &* 1_664_525 &+ 1_013_904_223
+                bytes[index] = UInt8(state >> 24)
+            }
+        }
+        let extra = Data("other".utf8)
+        /// The one file of the folder, which is the staging file.
+        func staged() throws -> URL {
+            let names = try fm.contentsOfDirectory(atPath: folder.path)
+            XCTAssertEqual(names.count, 1)
+            return folder.appendingPathComponent(try XCTUnwrap(names.first))
+        }
+        /// What something else does to the staging file while the page is
+        /// brought to the disk, and what the file holds afterwards.
+        let changes: [(note: String, change: (FileHandle) throws -> Void, left: Data)] = [
+            (
+                "added after the page",
+                {
+                    try $0.seekToEnd()
+                    try $0.write(contentsOf: extra)
+                }, page + extra
+            ),
+            (
+                "written over the end of the page",
+                {
+                    try $0.seek(toOffset: UInt64(page.count - extra.count))
+                    try $0.write(contentsOf: extra)
+                }, page.dropLast(extra.count) + extra
+            ),
+            (
+                "written over the start of the page",
+                {
+                    try $0.seek(toOffset: 0)
+                    try $0.write(contentsOf: extra)
+                }, extra + page.dropFirst(extra.count)
+            ),
+            (
+                "written over the page and past its end",
+                {
+                    try $0.seek(toOffset: UInt64(page.count - 2))
+                    try $0.write(contentsOf: extra)
+                }, page.dropLast(2) + extra
+            ),
+        ]
+        // The folder is reached through itself or by its path.
+        for access in [O_SEARCH, O_WRONLY] {
+            var output = ScanOutput(url: folder.appendingPathComponent("A page.jpg"), access: access)
+            for (note, change, left) in changes {
+                // The save is refused, or fails for a reason of its own
+                // after the file got the other data: an interrupt.
+                for interrupted in [false, true] {
+                    let stop = Cancellation()
+                    output.flush = { handle in
+                        try handle.synchronize()
+                        let other = try FileHandle(forWritingTo: try staged())
+                        try change(other)
+                        try other.close()
+                        if interrupted { stop.cancel() }
+                    }
+                    let note = "\(access) \(note) \(interrupted)"
+                    XCTAssertThrowsError(try output.write(cancel: stop) { page }, note) {
+                        let kept =
+                            " The staging file, with the scan and data that is not the scan's, stays at "
+                        if !interrupted {
+                            let refused =
+                                "Could not save \(output.url.path). Something else wrote to its staging file."
+                            XCTAssertTrue("\($0)".hasPrefix(refused + kept), "\(note): \($0)")
+                        }
+                        XCTAssertTrue("\($0)".contains(kept), "\(note): \($0)")
+                        XCTAssertTrue(
+                            "\($0)".hasSuffix(".partial (it is not removed with that data)."),
+                            "\(note): \($0)")
+                    }
+                    XCTAssertFalse(fm.fileExists(atPath: output.url.path), note)
+                    // Nothing of the other data is taken out.
+                    let file = try staged()
+                    XCTAssertTrue(try Data(contentsOf: file) == left, note)
+                    try fm.removeItem(at: file)
+                }
+            }
+            // A file that lost the end of the page holds nothing else. It
+            // is not saved as the page, and is emptied and removed.
+            output.flush = { handle in
+                try handle.synchronize()
+                try handle.truncate(atOffset: UInt64(page.count - 1))
+            }
+            XCTAssertThrowsError(try output.write { page }) {
+                let refused = "Could not save \(output.url.path). Something else wrote to its staging file."
+                XCTAssertEqual($0 as? Problem, Problem(refused))
+            }
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: folder.path), [])
+            // So is the page that a save wrote before it failed for a
+            // reason of its own, in part or whole.
+            for written in [0, 1, page.count / 2, page.count] {
+                output.flush = { handle in
+                    try handle.truncate(atOffset: UInt64(written))
+                    throw Problem("aborted")
+                }
+                XCTAssertThrowsError(try output.write { page }, "\(written)") {
+                    XCTAssertEqual($0 as? Problem, Problem("aborted"), "\(written)")
+                }
+                XCTAssertEqual(try fm.contentsOfDirectory(atPath: folder.path), [], "\(written)")
+            }
+            // The page alone is saved, all of it.
+            output.flush = { try $0.synchronize() }
+            try output.write { page }
+            XCTAssertTrue(try Data(contentsOf: output.url) == page)
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: folder.path), ["A page.jpg"])
+            try fm.removeItem(at: output.url)
+        }
+    }
+
+    func testOnlyAStagingFileOfItsOwnerAloneTakesThePage() throws {
+        // The staging file is made under one name, for its owner alone.
+        // Another name for it or other rights change neither the file that
+        // was opened nor what it holds. The page would be saved all the
+        // same, and stay within reach under the other name, or of others.
+        // Such a file takes no page, and one that took it is not saved.
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let elsewhere = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: elsewhere, withIntermediateDirectories: false)
+        defer {
+            try? fm.removeItem(at: folder)
+            try? fm.removeItem(at: elsewhere)
+        }
+        let linked = elsewhere.appendingPathComponent("Linked")
+        let page = Data("page".utf8)
+        func staged() throws -> URL {
+            let names = try fm.contentsOfDirectory(atPath: folder.path)
+            XCTAssertEqual(names.count, 1)
+            return folder.appendingPathComponent(try XCTUnwrap(names.first))
+        }
+        func rights(_ mode: Int) -> () throws -> Void {
+            { try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: try staged().path) }
+        }
+        /// What something else does to the staging file, and whether that
+        /// gives it a name elsewhere.
+        let changes: [(note: String, change: () throws -> Void, named: Bool)] = [
+            ("another name", { try fm.linkItem(at: try staged(), to: linked) }, true),
+            (
+                "another name that it was opened under",
+                {
+                    try fm.linkItem(at: try staged(), to: linked)
+                    _ = try Data(contentsOf: linked)
+                }, true
+            ),
+            ("rights for others to read", rights(0o644), false),
+            ("rights for a group to write", rights(0o620), false),
+            ("fewer rights", rights(0o400), false),
+            ("the right to run it", rights(0o700), false),
+        ]
+        // The folder is reached through itself or by its path.
+        for access in [O_SEARCH, O_WRONLY] {
+            var output = ScanOutput(url: folder.appendingPathComponent("A page.jpg"), access: access)
+            let refused =
+                "Could not save \(output.url.path). Its staging file got another name or other rights."
+            for (note, change, named) in changes {
+                // The file changes while the scanner moves, or while the
+                // page is brought to the disk.
+                for late in [false, true] {
+                    // The page gets to the disk only in a file that was
+                    // still its owner's alone when the scanner was done.
+                    var written = false
+                    output.flush = { handle in
+                        written = true
+                        try handle.synchronize()
+                        if late { try change() }
+                    }
+                    let note = "\(access) \(note) \(late)"
+                    XCTAssertThrowsError(
+                        try output.write {
+                            if !late { try change() }
+                            return page
+                        }, note
+                    ) {
+                        // The name of the staging file is removed. A file
+                        // with another name stays under that one, empty.
+                        guard named else { return XCTAssertEqual($0 as? Problem, Problem(refused), note) }
+                        XCTAssertTrue(
+                            "\($0)".hasPrefix(refused + " An empty staging file stays "), "\(note): \($0)")
+                        XCTAssertFalse("\($0)".contains(".partial"), "\(note): \($0)")
+                        // The system does not always tell that name.
+                        let told = "/Linked (something else gave it that name)."
+                        let untold = "under a name that something else gave it."
+                        XCTAssertTrue("\($0)".hasSuffix(told) || "\($0)".hasSuffix(untold), "\(note): \($0)")
+                    }
+                    XCTAssertEqual(written, late, note)
+                    XCTAssertFalse(fm.fileExists(atPath: output.url.path), note)
+                    XCTAssertEqual(try fm.contentsOfDirectory(atPath: folder.path), [], note)
+                    // Nothing of the page is left under the other name.
+                    XCTAssertEqual(try? Data(contentsOf: linked), named ? Data() : nil, note)
+                    try? fm.removeItem(at: linked)
+                }
+            }
+            // A scan that fails still leaves nothing of such a file.
+            XCTAssertThrowsError(
+                try output.write {
+                    try rights(0o644)()
+                    throw Problem("aborted")
+                }
+            ) { XCTAssertEqual($0 as? Problem, Problem("aborted")) }
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: folder.path), [])
+            // A name that is gone again, and rights that are back, leave
+            // the file as it was made.
+            output.flush = { try $0.synchronize() }
+            try output.write {
+                try fm.linkItem(at: try staged(), to: linked)
+                try fm.removeItem(at: linked)
+                try rights(0o644)()
+                try rights(0o600)()
+                return page
+            }
+            XCTAssertEqual(try Data(contentsOf: output.url), page)
+            let attributes = try fm.attributesOfItem(atPath: output.url.path)
+            XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
+            XCTAssertEqual(attributes[.referenceCount] as? Int, 1)
+            try fm.removeItem(at: output.url)
         }
     }
 }

@@ -419,6 +419,56 @@ final class WSScanTests: XCTestCase {
         }
     }
 
+    func testReferenceToTheImageIsAnIncludeOfXOPInTheScanDataOfWSScan() throws {
+        // An element is the one of its vocabulary only in the namespace of
+        // that vocabulary. The name alone can be that of anything.
+        let binary = Data([255, 216, 255, 217])
+        let (scan, xop) = (WSOperation.scan, MTOM.xop)
+        XCTAssertEqual(xop, "http://www.w3.org/2004/08/xop/include")
+        func page(_ data: String) throws -> Data {
+            let reply = try WSOperation.retrieve.response(Fixture.multipart(binary, data: data))
+            return try XCTUnwrap(reply.1).resolve(reply.0)
+        }
+        func include(_ namespace: String?, prefix: String = "x") -> String {
+            let declared = namespace.map { " xmlns:\(prefix)=\"\($0)\"" } ?? ""
+            let name = namespace == nil ? "Include" : "\(prefix):Include"
+            return "<\(name)\(declared) href=\"cid:page%40device\"/>"
+        }
+        // The prefix is the document's to choose, and so is a default.
+        XCTAssertEqual(try page("<ScanData>\(include(xop))</ScanData>"), binary)
+        XCTAssertEqual(try page("<ScanData>\(include(xop, prefix: "xop"))</ScanData>"), binary)
+        XCTAssertEqual(
+            try page("<ScanData><Include xmlns=\"\(xop)\" href=\"cid:page%40device\"/></ScanData>"), binary)
+        XCTAssertEqual(
+            try page("<w:ScanData xmlns:w=\"\(scan)\">\(include(xop))</w:ScanData>"), binary)
+        // An `Include` of another vocabulary, or of the response's own, is
+        // no reference to an attachment.
+        let others = [
+            "urn:other", "http://www.w3.org/2004/08/xop/include/", "http://www.w3.org/2004/08/xop/Include",
+            "http://www.w3.org/2001/XInclude", scan,
+        ]
+        for namespace in others {
+            XCTAssertThrowsError(try page("<ScanData>\(include(namespace))</ScanData>"), namespace) {
+                XCTAssertEqual($0 as? Problem, Problem("WS-Scan referenced a missing image."))
+            }
+        }
+        XCTAssertThrowsError(try page("<ScanData>\(include(nil))</ScanData>")) {
+            XCTAssertEqual($0 as? Problem, Problem("WS-Scan referenced a missing image."))
+        }
+        // Neither is the reference in a `ScanData` of another vocabulary.
+        for namespace in ["urn:other", xop, ""] {
+            let data = "<ScanData xmlns=\"\(namespace)\">\(include(xop))</ScanData>"
+            XCTAssertThrowsError(try page(data), namespace) {
+                XCTAssertEqual($0 as? Problem, Problem("WS-Scan referenced a missing image."))
+            }
+        }
+        // The response still holds one element of each name.
+        let twice = "<ScanData>\(include("urn:other", prefix: "o"))\(include(xop))</ScanData>"
+        XCTAssertThrowsError(try page(twice)) {
+            XCTAssertEqual($0 as? Problem, Problem("Expected one Include element."))
+        }
+    }
+
     func testFaultsAndUnexpectedReplies() throws {
         for status in [200, 500] {
             XCTAssertThrowsError(try WSOperation.create.response(Fixture.soap(Fixture.busy, status: status)))

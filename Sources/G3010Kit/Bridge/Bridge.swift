@@ -18,18 +18,31 @@ struct Bridge: Equatable {
         }
     }
 
-    static func select(_ args: [String], previous: Bridge? = nil) throws -> Bridge {
+    /// The printer that the options name, and the UUID that they or the
+    /// printer itself give it. A printer that is reached by its host alone
+    /// names none. Finding the printer can take a search of the network.
+    static func choose(
+        _ args: [String], lookup: PrinterLookup = PrinterLookup()
+    ) throws -> (host: PrinterHost, uuid: UUID?) {
         let options = try Options(args, values: Options.printer.union(["--uuid"]))
-        let printer = try PrinterLookup().select(
+        let printer = try lookup.select(
             host: options.host, queue: options.queue, named: options["--queue"] != nil)
         let uuid = try options.serviceID?.uuid
-        let saved = previous?.host == printer.host ? previous?.uuid : nil
-        return Bridge(host: printer.host, uuid: uuid ?? printer.uuid ?? saved ?? UUID())
+        return (printer.host, uuid ?? printer.uuid)
+    }
+
+    /// A bridge in a terminal saves nothing, and gets a UUID of its own
+    /// where nothing names one.
+    static func select(_ args: [String], lookup: PrinterLookup = PrinterLookup()) throws -> Bridge {
+        let chosen = try choose(args, lookup: lookup)
+        return Bridge(host: chosen.host, uuid: chosen.uuid ?? UUID())
     }
 }
 
 extension Bridge {
-    static func command(_ args: [String], agent: Agent = Agent()) throws {
+    static func command(
+        _ args: [String], agent: Agent = Agent(), lookup: PrinterLookup = PrinterLookup()
+    ) throws {
         guard geteuid() != 0 else { throw Problem("Run g3010 bridge as the signed-in user, without sudo.") }
         // An interrupt must not end this program while an agent that may not
         // get ready is loaded, or before the files it replaced are back. Nor
@@ -59,10 +72,15 @@ extension Bridge {
         default:
             let options = Array(args.dropFirst())
             switch args.first {
-            case "run": try select(options).run()
+            case "run": try select(options, lookup: lookup).run()
             case "install":
-                let bridge = try select(options, previous: agent.files.configuration())
-                try withInterrupts(stop) { try agent.install(bridge, cancel: stop) }
+                // The search for the printer can outlast another command
+                // that installs one. The agent that is saved is therefore
+                // not read here, ahead of the search and of the lock.
+                let chosen = try choose(options, lookup: lookup)
+                let bridge = try withInterrupts(stop) {
+                    try agent.install(host: chosen.host, uuid: chosen.uuid, cancel: stop)
+                }
                 print("AirScan is ready for \(bridge.host) and will start at login.")
             default: throw Problem(Command.usage)
             }

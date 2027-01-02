@@ -353,6 +353,9 @@ struct ScanOutput {
     /// What the folder of the output is opened for: the search for a name
     /// in it. A test gives what a kernel before macOS 13 makes of that.
     var access = O_SEARCH
+    /// What brings the page to the disk once it is in the staging file. A
+    /// test gives what something else does to that file meanwhile.
+    var flush: (FileHandle) throws -> Void = { try $0.synchronize() }
 
     /// Reserve a private staging file alongside the destination before any
     /// movement of the scanner. Publish only complete data, without replacing
@@ -372,7 +375,18 @@ struct ScanOutput {
     /// its own name or under another. The page is written only to a file
     /// that still has its name and is still empty, and a save that fails
     /// takes out only what it wrote itself. A file that holds anything else
-    /// is neither emptied nor removed.
+    /// is neither emptied nor removed. Writing a large page takes its time
+    /// too, and something else can write to the file meanwhile. The file is
+    /// therefore read again once the page is on the disk. It is saved only
+    /// where it holds the bytes of the page and no others, and a save that
+    /// fails empties it only where it holds nothing but the page, as far as
+    /// that was written. The page is also its owner's alone. The staging
+    /// file is made with one name and for its owner, and a file that got a
+    /// second name or other rights since then would let the page be read
+    /// under that name, or by others. Such a file takes no page, and one
+    /// that took it is not saved. Each of these looks tells what the file
+    /// is at that moment. What holds it open can write to it after the last
+    /// one, as it can after the save.
     func write(cancel: Cancellation = Cancellation(), _ scan: () throws -> Data) throws {
         let folder = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(
@@ -393,47 +407,84 @@ struct ScanOutput {
         defer { if opened >= 0 { close(opened) } }
         let (directory, partial) =
             opened >= 0 ? (opened, name) : (AT_FDCWD, folder.appendingPathComponent(name).path)
-        let fd = openat(directory, partial, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        // The file is read again before it is saved or emptied.
+        let fd = openat(directory, partial, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Problem("Cannot create a file in \(folder.path).") }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
+        /// What the system holds of the file that was opened, where that
+        /// can be told.
+        func held() -> stat? {
+            var file = stat()
+            return fstat(fd, &file) == 0 ? file : nil
+        }
+        // The file as it was made: its kind, its rights and its owner.
+        let made = held()
         /// Whether the name of the staging file still leads to the file
         /// that was opened under it.
         func staged() -> Bool {
-            var (entry, file) = (stat(), stat())
-            return fstat(fd, &file) == 0 && fstatat(directory, partial, &entry, AT_SYMLINK_NOFOLLOW) == 0
-                && entry.st_dev == file.st_dev && entry.st_ino == file.st_ino
+            var entry = stat()
+            guard let file = held(), fstatat(directory, partial, &entry, AT_SYMLINK_NOFOLLOW) == 0 else {
+                return false
+            }
+            return entry.st_dev == file.st_dev && entry.st_ino == file.st_ino
         }
-        /// The bytes that the staging file holds, where that can be told.
-        func size() -> off_t? {
-            var file = stat()
-            return fstat(fd, &file) == 0 ? file.st_size : nil
+        /// Whether the staging file is still its owner's alone: under one
+        /// name, and with the rights and the owner that it was made with.
+        func secluded() -> Bool {
+            guard let made, let file = held() else { return false }
+            return file.st_nlink == 1 && file.st_mode == made.st_mode && file.st_uid == made.st_uid
         }
-        // Whether this save has begun to write the page to the staging file.
-        var written = false
+        /// Whether the staging file holds the start of `page` and nothing
+        /// else: all of the page where it is `whole`, and otherwise as much
+        /// of it as was written, which can be none.
+        func holds(_ page: Data, whole: Bool) -> Bool {
+            guard let length = held().map({ Int($0.st_size) }),
+                whole ? length == page.count : length <= page.count
+            else { return false }
+            var buffer = [UInt8](repeating: 0, count: min(length, 1 << 20))
+            var offset = 0
+            while offset < length {
+                let count = pread(fd, &buffer, min(buffer.count, length - offset), off_t(offset))
+                if count < 0, errno == EINTR { continue }
+                guard count > 0 else { return false }
+                let same = page.withUnsafeBytes { bytes in
+                    bytes.baseAddress.map { memcmp($0 + offset, buffer, count) == 0 } ?? false
+                }
+                guard same else { return false }
+                offset += count
+            }
+            // What was added while the file was read is not the page either.
+            return held().map { Int($0.st_size) } == length
+        }
+        let moved = Problem("Could not save \(url.path). Its staging file was moved or replaced.")
+        let shared = Problem("Could not save \(url.path). Its staging file got another name or other rights.")
+        let foreign = Problem("Could not save \(url.path). Something else wrote to its staging file.")
+        // The page, once this save has begun to write it to the staging file.
+        var page: Data?
         do {
             let bytes = try scan()
             guard !bytes.isEmpty else { throw Problem("Empty scan.") }
             // The scanner took its time. The page goes to the staging file
-            // as it was left: under its name, and empty. What a file holds
-            // by now that has another name, or that something wrote to,
-            // would be written over, and the rest of it saved with the page.
-            guard staged() else {
-                throw Problem("Could not save \(url.path). Its staging file was moved or replaced.")
-            }
-            guard size() == 0 else {
-                throw Problem("Could not save \(url.path). Something else wrote to its staging file.")
-            }
-            written = true
+            // as it was left: under its name and no other, with the rights
+            // that it was made with, and empty. What a file holds by now
+            // that has another name, or that something wrote to, would be
+            // written over, and the rest of it saved with the page.
+            guard staged() else { throw moved }
+            guard secluded() else { throw shared }
+            guard held()?.st_size == 0 else { throw foreign }
+            page = bytes
             try handle.write(contentsOf: bytes)
-            try handle.synchronize()
+            try flush(handle)
             // An interrupt during a slow write must still keep the file back.
             try cancel.check()
             // The page went to the file that was opened. Another file that
-            // has its name by now would be saved in place of it.
-            guard staged() else {
-                throw Problem("Could not save \(url.path). Its staging file was moved or replaced.")
-            }
+            // has its name by now would be saved in place of it. The write
+            // took its time as well. The file that is saved is still its
+            // owner's alone, and holds the page and nothing else.
+            guard staged() else { throw moved }
+            guard secluded() else { throw shared }
+            guard holds(bytes, whole: true) else { throw foreign }
             guard renameatx_np(directory, partial, AT_FDCWD, url.path, UInt32(RENAME_EXCL)) == 0 else {
                 throw Problem("Could not save \(url.path) (\(String(cString: strerror(errno)))).")
             }
@@ -442,27 +493,42 @@ struct ScanOutput {
             // file, and a file that was moved has a name that is not known
             // here. The page is taken out of either through the descriptor.
             // Only the page is. A file that this save has not written to
-            // holds nothing of it, and what something else put there is not
-            // this save's to take out or to remove.
-            let own = written || size() == 0
+            // holds nothing of it, and one that it has written to holds the
+            // page as far as that got. What something else put there, over
+            // the page or after it, is not this save's to take out or to
+            // remove, and the page then stays with it.
+            let own = holds(page ?? Data(), whole: false)
             let kept =
                 !own
-                ? "The staging file, with data that is not the scan's,"
-                : !written || ftruncate(fd, 0) == 0 ? "An empty staging file" : "The scan"
+                ? "The staging file, with \(page == nil ? "" : "the scan and ")data that is not the scan's,"
+                : page == nil || ftruncate(fd, 0) == 0 ? "An empty staging file" : "The scan"
             var reason = "its name leads elsewhere"
             // Another file under the name is not this one's to remove.
+            var removed = false
             if staged() {
-                if own, unlinkat(directory, partial, 0) == 0 { throw error }
-                reason = own ? String(cString: strerror(errno)) : "it is not removed with that data"
+                removed = own && unlinkat(directory, partial, 0) == 0
+                if !removed {
+                    reason = own ? String(cString: strerror(errno)) : "it is not removed with that data"
+                }
             }
-            // A file without any name left is gone once it is closed.
-            var file = stat()
-            if fstat(fd, &file) == 0, file.st_nlink == 0 { throw error }
+            // A file without any name left is gone once it is closed. One
+            // whose name was removed counts as gone where nothing tells
+            // how many names it has.
+            let names = held().map { Int($0.st_nlink) }
+            if names == 0 || (removed && names == nil) { throw error }
             var path = [UInt8](repeating: 0, count: Int(MAXPATHLEN))
-            let place =
+            let known =
                 fcntl(fd, F_GETPATH, &path) == 0
-                ? String(decoding: path.prefix { $0 != 0 }, as: UTF8.self)
-                : folder.appendingPathComponent(name).path
+                ? String(decoding: path.prefix { $0 != 0 }, as: UTF8.self) : nil
+            // The name that was removed was not the only one. The file
+            // stays under the other, which the system does not always tell.
+            if removed {
+                guard let known, !known.hasSuffix("/" + name) else {
+                    throw Problem("\(error) \(kept) stays under a name that something else gave it.")
+                }
+                throw Problem("\(error) \(kept) stays at \(known) (something else gave it that name).")
+            }
+            let place = known ?? folder.appendingPathComponent(name).path
             throw Problem("\(error) \(kept) stays at \(place) (\(reason)).")
         }
     }

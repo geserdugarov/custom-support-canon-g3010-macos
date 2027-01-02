@@ -24,7 +24,7 @@ The installer contains no scripts. Creating an unshared CUPS queue, changing the
 | Package payload | `/Applications/G3010.app` and `/usr/local/bin/g3010` | Remove only those installed items |
 | Canon driver | Installed separately by the user | Follow Canon's instructions |
 
-An existing agent with an unfamiliar definition or unexpected file type is left alone. Replacing the app leaves an installed agent's private executable unchanged until you reinstall or run `g3010 bridge doctor --repair`.
+An existing agent with an unfamiliar definition or unexpected file type is left alone, also where its files change while the agent is being stopped for removal. Replacing the app leaves an installed agent's private executable unchanged until you reinstall or run `g3010 bridge doctor --repair`.
 
 ## Reporting a problem
 

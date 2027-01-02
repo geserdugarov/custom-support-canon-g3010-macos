@@ -55,16 +55,22 @@ struct AgentFiles {
 
     /// Never follow a symlink at a path the installer can replace or remove.
     private func exists(_ file: URL, directory: Bool = false) throws -> Bool {
+        try inspect(file, directory: directory) != nil
+    }
+
+    /// What the system holds of a file of this user, and nil where there
+    /// is none.
+    private func inspect(_ file: URL, directory: Bool = false) throws -> stat? {
         var info = stat()
         if lstat(file.path, &info) != 0 {
-            if errno == ENOENT { return false }
+            if errno == ENOENT { return nil }
             throw Problem("Cannot inspect \(file.path).")
         }
         let kind = info.st_mode & S_IFMT
         guard info.st_uid == geteuid(), kind == (directory ? S_IFDIR : S_IFREG) else {
             throw Problem("Unexpected file type or owner at \(file.path).")
         }
-        return true
+        return info
     }
 
     func configuration() throws -> Bridge? {
@@ -80,6 +86,29 @@ struct AgentFiles {
 
     func backupBinary() throws -> Data? {
         try exists(binary) ? Data(contentsOf: binary) : nil
+    }
+
+    /// The agent as it is installed: the printer of its definition, and
+    /// what tells its program from a file that took its place or that was
+    /// written again. That is where the program is kept, its size and when
+    /// it was last written. The program itself is not read, because one
+    /// that gives no right to read it is an agent's all the same.
+    struct Installation: Equatable {
+        let bridge: Bridge
+        let program: [Int64]?
+    }
+
+    /// The agent that is installed, and nil where there is none. A
+    /// definition that is not known here ends this like `configuration`.
+    func installation() throws -> Installation? {
+        guard let bridge = try configuration() else { return nil }
+        let program = try inspect(binary).map { info in
+            [
+                Int64(info.st_dev), Int64(bitPattern: info.st_ino), info.st_size,
+                Int64(info.st_mtimespec.tv_sec), Int64(info.st_mtimespec.tv_nsec),
+            ]
+        }
+        return Installation(bridge: bridge, program: program)
     }
 
     /// The two files of an agent. An installation that fails has replaced

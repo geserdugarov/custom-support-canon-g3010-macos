@@ -62,6 +62,48 @@ final class ServiceTests: XCTestCase {
             ScanRegion(x: 3, width: 1272, height: 1754, unitsPerInch: 150))
     }
 
+    func testRegionUnitsThatAreGivenAreReadWhole() throws {
+        // The same rectangle is 1200 × 1800 pixels at 600 dpi, or units of
+        // 1/300 inch, which are twice as long each way. Units that are
+        // left out are pixels. Units that are given have to be one of the
+        // two names, alone or behind one prefix.
+        func region(_ units: String?) throws -> ScanRegion {
+            let field = units.map { "<pwg:ContentRegionUnits>\($0)</pwg:ContentRegionUnits>" } ?? ""
+            return try ESCL.settings(
+                ScanFixtures.ticket(
+                    """
+                    <scan:XResolution>600</scan:XResolution>
+                    <pwg:ScanRegion>\(field)<pwg:Width>1200</pwg:Width><pwg:Height>1800</pwg:Height>
+                    </pwg:ScanRegion>
+                    """)
+            ).region
+        }
+        let pixels = ScanRegion(width: 1200, height: 1800, unitsPerInch: 600)
+        let units = ScanRegion(width: 1200, height: 1800)
+        XCTAssertEqual(try region(nil), pixels)
+        for stated in ["Pixels", "escl:Pixels", "scan:Pixels", " escl:Pixels\n", "e-s_c.l2:Pixels"] {
+            XCTAssertEqual(try region(stated), pixels, stated)
+        }
+        for stated in [
+            "ThreeHundredthsOfInches", "escl:ThreeHundredthsOfInches", "pwg:ThreeHundredthsOfInches",
+        ] {
+            XCTAssertEqual(try region(stated), units, stated)
+        }
+        // A value that holds no name is not a region without units, and one
+        // that ends with a name is not that name.
+        let malformed = [
+            "", " ", ":", "::", "escl:", ":Pixels", "escl:Pixels:", "escl::Pixels", "a:b:Pixels",
+            "a:b:ThreeHundredthsOfInches", ":ThreeHundredthsOfInches", "ThreeHundredthsOfInches:",
+            "es cl:Pixels", "escl: Pixels", "escl:Pixels escl:Pixels", "é:Pixels", "escl:pixels", "Inches",
+            "escl:Other",
+        ]
+        for stated in malformed {
+            XCTAssertThrowsError(try region(stated), "\"\(stated)\"") {
+                XCTAssertEqual($0 as? Problem, ESCL.invalid, "\"\(stated)\"")
+            }
+        }
+    }
+
     func testOddPixelRegionsAt600DpiKeepTheirEdgesUpToTheBedBoundary() throws {
         func region(width: Int) -> Data {
             ScanFixtures.ticket(

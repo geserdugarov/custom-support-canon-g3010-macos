@@ -21,7 +21,12 @@ import Foundation
 /// the sequential frames that a scanner writes as the page passes. Any other
 /// kind of frame is not accepted. Of the segments that are not read here,
 /// only those of an application and comments are passed over. No other
-/// marker is accepted.
+/// marker is accepted. Two segments of an application state the density of
+/// the image: the JFIF header and the Exif data. Each is taken once, and
+/// ahead of the image data. Image I/O reads either of them wherever it
+/// stands before the first scan, and neither after it. Of two it reads the
+/// first. A reader that takes the other one goes by a density that nothing
+/// here has seen, so a file that holds one is not accepted.
 extension RasterFile {
     /// Three components are a luminance with two color differences, or red,
     /// green and blue. Image I/O takes four for the inks of a print, and
@@ -64,6 +69,10 @@ struct JPEGCodes {
         var data = JPEGReader(bytes: start, count: bytes.count, position: 2)
         var frame: JPEGFrame?
         var interval = 0
+        // Whether a scan has come, and the kinds of segment that state a
+        // density and have come.
+        var scanned = false
+        var stated: Set<UInt8> = []
         while let marker = data.marker() {
             switch marker {
             case 0xD9:
@@ -90,8 +99,14 @@ struct JPEGCodes {
                     codes.baseAddress.map { data.follow(scan, codes: $0, interval: interval) } ?? false
                 }
                 guard whole else { return nil }
+                scanned = true
             // A decoder passes over what an application adds, and comments.
-            case 0xE0...0xEF, 0xFE: guard data.segment() != nil else { return nil }
+            // What states a density is not passed over as often as it comes.
+            case 0xE0...0xEF, 0xFE:
+                guard let segment = data.segment() else { return nil }
+                if Self.statesDensity(marker, segment) {
+                    guard !scanned, stated.insert(marker).inserted else { return nil }
+                }
             // Progressive, lossless and arithmetic frames, a height that
             // follows the scan, and markers that stand alone or in a scan.
             // The rest are reserved, or belong to a hierarchy of frames and
@@ -102,6 +117,19 @@ struct JPEGCodes {
             }
         }
         return nil
+    }
+
+    /// Whether a segment of an application is one of the two that state a
+    /// density, which its first bytes tell: the JFIF header in the first
+    /// kind of segment, and the Exif data in the second. The same bytes in
+    /// a segment of another kind are something else, and Image I/O reads
+    /// no density from them.
+    private static func statesDensity(_ marker: UInt8, _ segment: UnsafeBufferPointer<UInt8>) -> Bool {
+        switch marker {
+        case 0xE0: segment.starts(with: "JFIF\0".utf8)
+        case 0xE1: segment.starts(with: "Exif\0\0".utf8)
+        default: false
+        }
     }
 
     /// Each table of a segment starts with its class and number. The count

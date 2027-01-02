@@ -79,15 +79,18 @@ enum ScanFixtures {
     /// and the image has `page`, and the package names `start`. The
     /// envelope refers to the image as `reference`, in a URI of `scheme`.
     /// The `preamble` comes before the first delimiter, and `padding` after
-    /// the boundary of each one.
+    /// the boundary of each one. `data` is what the response holds in
+    /// place of that reference.
     static func multipart(
         _ image: Data, reference: String = "page%40device", scheme: String = "cid",
         control: String? = "<control>", start: String? = "<control>", page: String? = "<page@device>",
-        encoding: String? = nil, preamble: String = "", padding: String = ""
+        encoding: String? = nil, preamble: String = "", padding: String = "", data: String? = nil
     ) -> HTTPReply {
-        let include = """
-            <ScanData><x:Include xmlns:x="http://www.w3.org/2004/08/xop/include" href="\(scheme):\(reference)"/></ScanData>
-            """
+        let include =
+            data
+                ?? """
+                <ScanData><x:Include xmlns:x="http://www.w3.org/2004/08/xop/include" href="\(scheme):\(reference)"/></ScanData>
+                """
         var data = Data(preamble.utf8) + part(control, Self.control(encoding), padding: padding)
         data += reply(.retrieve, include).data
         data += Data("\r\n".utf8) + part(page, "Content-Transfer-Encoding: binary", padding: padding)

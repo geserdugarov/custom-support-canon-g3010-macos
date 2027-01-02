@@ -941,6 +941,125 @@ final class AgentTests: XCTestCase {
         try assertInstalled("first installation")
     }
 
+    func testAgentWhoseFilesChangeWhileItStopsIsNotRemoved() throws {
+        // launchd gives the agent half a minute to stop. The lock keeps the
+        // other commands of this tool out for that time, and nothing else.
+        var agent = agent()
+        let launch = agent.launch
+        let fm = FileManager.default
+        let program = Data("first version".utf8)
+        /// What something else does to the files while the agent stops.
+        var meanwhile: () throws -> Void = {}
+        agent.launch = { args, quiet in
+            let status = try launch(args, quiet)
+            if args[0] == "bootout" { try meanwhile() }
+            return status
+        }
+        /// A file with other contents in the place of another, as a tool
+        /// puts it there that writes a file whole before it names it.
+        func exchange(_ file: URL, for contents: Data) throws {
+            let staged = file.deletingLastPathComponent().appendingPathComponent("staged")
+            try contents.write(to: staged)
+            XCTAssertEqual(rename(staged.path, file.path), 0)
+        }
+        /// The agent as it was installed, and running.
+        func installed() throws {
+            try? fm.removeItem(at: files.plist)
+            try? fm.removeItem(at: files.binary)
+            try files.install(bridge, executable: program)
+            loaded = true
+        }
+        let changed = Problem(
+            "The files of the AirScan agent changed while it was stopped. Leaving them untouched.")
+        let unknown = Problem("Unrecognized LaunchAgent at \(files.plist.path). Leaving it untouched.")
+
+        // Another tool puts its own definition in the place of the agent's.
+        let foreign = try PropertyListSerialization.data(
+            fromPropertyList: ["Label": AgentFiles.label, "ProgramArguments": ["/usr/bin/true"]],
+            format: .xml, options: 0)
+        try installed()
+        meanwhile = { try exchange(self.files.plist, for: foreign) }
+        operations = []
+        XCTAssertThrowsError(try agent.uninstall()) { XCTAssertEqual($0 as? Problem, unknown) }
+        XCTAssertEqual(operations, ["print", "bootout", "print"])
+        XCTAssertFalse(loaded)
+        XCTAssertEqual(try Data(contentsOf: files.plist), foreign)
+        XCTAssertEqual(try Data(contentsOf: files.binary), program)
+        // It stays there like one that was found from the start.
+        XCTAssertThrowsError(try agent.uninstall()) { XCTAssertEqual($0 as? Problem, unknown) }
+        XCTAssertEqual(try Data(contentsOf: files.plist), foreign)
+
+        // A definition of this tool for another printer is not the agent
+        // that was asked to go either.
+        let other = Bridge(host: try PrinterHost("new.local"), uuid: UUID())
+        try installed()
+        meanwhile = { try exchange(self.files.plist, for: self.files.encoded(other)) }
+        XCTAssertThrowsError(try agent.uninstall()) { XCTAssertEqual($0 as? Problem, changed) }
+        XCTAssertFalse(loaded)
+        XCTAssertEqual(try files.configuration(), other)
+        XCTAssertEqual(try files.backupBinary(), program)
+
+        // Neither is an agent with another program: a file that took the
+        // place of the first one, and one that was written again, with
+        // more bytes or with as many at a later time.
+        let stamp = Date(timeIntervalSinceNow: 3600)
+        let programs: [(String, () throws -> Void)] = [
+            ("exchanged", { try exchange(self.files.binary, for: program) }),
+            ("longer", { try Data("another version".utf8).write(to: self.files.binary) }),
+            (
+                "later",
+                { try fm.setAttributes([.modificationDate: stamp], ofItemAtPath: self.files.binary.path) }
+            ),
+            ("removed", { try fm.removeItem(at: self.files.binary) }),
+        ]
+        for (note, change) in programs {
+            try installed()
+            meanwhile = change
+            XCTAssertThrowsError(try agent.uninstall(), note) {
+                XCTAssertEqual($0 as? Problem, changed, note)
+            }
+            XCTAssertFalse(loaded, note)
+            XCTAssertEqual(try files.configuration(), bridge, note)
+            XCTAssertEqual(fm.fileExists(atPath: files.binary.path), note != "removed", note)
+        }
+        // A definition that lost its program is one without an agent.
+        try installed()
+        meanwhile = { try fm.removeItem(at: self.files.plist) }
+        XCTAssertThrowsError(try agent.uninstall()) {
+            XCTAssertEqual(
+                $0 as? Problem, Problem("Found \(files.binary.path) without a matching LaunchAgent."))
+        }
+        XCTAssertEqual(try Data(contentsOf: files.binary), program)
+
+        // Files that are gone by then leave nothing to remove.
+        try installed()
+        meanwhile = {
+            try fm.removeItem(at: self.files.plist)
+            try fm.removeItem(at: self.files.binary)
+        }
+        XCTAssertNoThrow(try agent.uninstall())
+        XCTAssertFalse(loaded)
+        XCTAssertNil(try files.configuration())
+        // The same definition in another file is the same agent, and so is
+        // a program that only got other rights. Both are removed.
+        try installed()
+        meanwhile = {
+            try exchange(self.files.plist, for: self.files.encoded(self.bridge))
+            try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: self.files.binary.path)
+        }
+        XCTAssertNoThrow(try agent.uninstall())
+        XCTAssertFalse(loaded)
+        XCTAssertNil(try files.configuration())
+        XCTAssertFalse(fm.fileExists(atPath: files.binary.path))
+        // An agent that was not running is not waited for, and is removed
+        // as it was found.
+        try installed()
+        loaded = false
+        meanwhile = { XCTFail("Nothing was asked to stop.") }
+        XCTAssertNoThrow(try agent.uninstall())
+        XCTAssertNil(try files.configuration())
+    }
+
     func testInterruptDuringStopOrRemovalIsHeldUntilTheAgentIsGone() throws {
         var agent = agent()
         try agent.install(bridge)
@@ -1145,10 +1264,75 @@ final class AgentTests: XCTestCase {
         try agent.install(bridge)
         try agent.stop()
         try FileManager.default.removeItem(at: files.binary)
-        let selected = try Bridge.select(["--host", "pixma.local"], previous: agent.requireInstalled())
-        XCTAssertEqual(selected, bridge)
-        try agent.install(selected)
+        let chosen = try Bridge.choose(["--host", "pixma.local"])
+        XCTAssertEqual(chosen.host, bridge.host)
+        XCTAssertNil(chosen.uuid)
+        XCTAssertEqual(try agent.install(host: chosen.host, uuid: chosen.uuid), bridge)
         XCTAssertTrue(loaded)
+        XCTAssertEqual(try files.configuration(), bridge)
         XCTAssertEqual(try files.backupBinary(), Data("first version".utf8))
+    }
+
+    func testInstallationChoosesTheSavedUUIDUnderItsLock() throws {
+        let agent = agent()
+        let host = bridge.host
+        let other = try PrinterHost("new.local")
+        // A printer that is installed by its host alone gets a UUID of its
+        // own, and keeps it when it is installed again.
+        let first = try agent.install(host: host, uuid: nil)
+        XCTAssertEqual(first.host, host)
+        XCTAssertEqual(try files.configuration(), first)
+        XCTAssertEqual(try agent.install(host: host, uuid: nil), first)
+        // A UUID that the command or the printer names takes its place,
+        // and another host does not get the one that is saved.
+        let named = UUID()
+        XCTAssertEqual(try agent.install(host: host, uuid: named), Bridge(host: host, uuid: named))
+        XCTAssertEqual(try agent.install(host: host, uuid: nil), Bridge(host: host, uuid: named))
+        let moved = try agent.install(host: other, uuid: nil)
+        XCTAssertEqual(moved.host, other)
+        XCTAssertNotEqual(moved.uuid, named)
+        XCTAssertEqual(try files.configuration(), moved)
+        try agent.uninstall()
+
+        // Another command installs the printer while this one still looks
+        // for it. The UUID that is saved by then is the one to keep. Before
+        // the search nothing was saved, and a UUID would have been made up.
+        var searches = 0
+        let lookup = PrinterLookup(
+            inspect: { _ in nil },
+            discover: {
+                searches += 1
+                try self.agent().install(self.bridge)
+                return Printer(host: host)
+            })
+        try Bridge.command(["install"], agent: agent, lookup: lookup)
+        XCTAssertEqual(searches, 1)
+        XCTAssertEqual(try files.configuration(), bridge)
+        XCTAssertTrue(loaded)
+        // The agent that was saved before the search is replaced meanwhile.
+        // Its UUID goes with it, whether the other command named one for
+        // the same host or installed another printer.
+        let replaced = Bridge(host: host, uuid: UUID())
+        var meanwhile = replaced
+        let later = PrinterLookup(
+            inspect: { _ in nil },
+            discover: {
+                try self.agent().install(meanwhile)
+                return Printer(host: host)
+            })
+        try Bridge.command(["install"], agent: agent, lookup: later)
+        XCTAssertEqual(try files.configuration(), replaced)
+        meanwhile = Bridge(host: other, uuid: UUID())
+        try Bridge.command(["install"], agent: agent, lookup: later)
+        let fresh = try XCTUnwrap(try files.configuration())
+        XCTAssertEqual(fresh.host, host)
+        XCTAssertFalse([bridge.uuid, replaced.uuid, meanwhile.uuid].contains(fresh.uuid))
+        // A UUID that the printer or the command names still stands.
+        let found = Printer(host: host, uuid: UUID())
+        let advertised = PrinterLookup(inspect: { _ in nil }, discover: { found })
+        try Bridge.command(["install"], agent: agent, lookup: advertised)
+        XCTAssertEqual(try files.configuration(), Bridge(host: host, uuid: try XCTUnwrap(found.uuid)))
+        try Bridge.command(["install", "--uuid", named.uuidString], agent: agent, lookup: advertised)
+        XCTAssertEqual(try files.configuration(), Bridge(host: host, uuid: named))
     }
 }

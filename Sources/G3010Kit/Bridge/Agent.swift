@@ -243,6 +243,25 @@ struct Agent {
         try exclusive { try replace(with: bridge, cancel: cancel) }
     }
 
+    /// Install a printer whose UUID may not be settled yet. Where neither
+    /// the command nor the printer names one, the printer keeps the UUID
+    /// that the saved agent has for the same host, and gets a new one
+    /// otherwise. Image Capture knows the scanner by that UUID. The saved
+    /// agent is read under the lock, like the one that a repair installs
+    /// again. Another command can have installed the printer while this one
+    /// was still looking for it, and a UUID that was read before that is
+    /// the one of an agent that is no longer there, or none at all.
+    @discardableResult
+    func install(host: PrinterHost, uuid: UUID?, cancel: Cancellation = Cancellation()) throws -> Bridge {
+        try exclusive {
+            let saved = try files.configuration()
+            let kept = saved?.host == host ? saved?.uuid : nil
+            let bridge = Bridge(host: host, uuid: uuid ?? kept ?? UUID())
+            try replace(with: bridge, cancel: cancel)
+            return bridge
+        }
+    }
+
     /// Install the saved printer again with the current executable. The
     /// configuration is read under the lock, so this neither puts back what
     /// another command has replaced nor what it has removed.
@@ -357,10 +376,25 @@ struct Agent {
         }
     }
 
+    /// Only an agent whose definition is known here is removed. The agent
+    /// can take half a minute to stop, and its files can change meanwhile:
+    /// the lock keeps this tool's other commands out, and nothing else.
+    /// What is there once the agent is gone is therefore read again. A
+    /// definition that is not known by then ends the removal like one that
+    /// was there from the start. So does any other change, to the
+    /// definition or to the program, because the agent that was found is
+    /// the one that was asked to go. The files are left as they are, and
+    /// the agent stays stopped. Files that are gone by then leave nothing
+    /// to remove.
     func uninstall() throws {
         try exclusive {
-            guard try files.configuration() != nil else { return }
+            guard let installed = try files.installation() else { return }
             try unload()
+            guard let found = try files.installation() else { return }
+            guard found == installed else {
+                throw Problem(
+                    "The files of the AirScan agent changed while it was stopped. Leaving them untouched.")
+            }
             try files.restore(nil, executable: nil)
         }
     }

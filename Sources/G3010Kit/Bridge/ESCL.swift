@@ -41,13 +41,25 @@ enum ESCL {
     }
 
     private static func rectangle(_ area: Element, dpi: Int) throws -> ScanRegion {
-        let units = try area.field("ContentRegionUnits")?.split(separator: ":").last
-        let scale: Int
-        switch units {
-        case "ThreeHundredthsOfInches": scale = 300
-        // Image Capture also sends rectangles in pixels at the selected dpi.
-        case "Pixels", nil: scale = dpi
-        default: throw invalid
+        // The units are a name that one prefix can precede, as in
+        // `escl:Pixels`. A region that leaves them out is in pixels. Units
+        // that are given are read whole. A value that only ends with a
+        // name, or that holds none between its colons, is not taken for
+        // that name or for no units. The rectangle would then be another
+        // part of the bed at 150 and at 600 dpi.
+        var scale = dpi
+        if let stated = try area.field("ContentRegionUnits") {
+            let parts = stated.split(separator: ":", omittingEmptySubsequences: false)
+            let prefixed =
+                parts.count == 2 && !parts[0].isEmpty
+                && parts[0].allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }
+            guard parts.count == 1 || prefixed else { throw invalid }
+            switch parts[parts.count - 1] {
+            case "ThreeHundredthsOfInches": scale = 300
+            // Image Capture also sends rectangles in pixels at the selected dpi.
+            case "Pixels": break
+            default: throw invalid
+            }
         }
         // The rectangle keeps its own units, so each pixel edge reaches the
         // scanner as it was requested. At 600 dpi an odd edge lies between
