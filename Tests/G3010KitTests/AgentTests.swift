@@ -32,6 +32,14 @@ final class AgentTests: XCTestCase {
     /// whether it did or not.
     private var unreadableAfterRequest = 0
     private var operations: [String] = []
+    /// The nanoseconds of the clock that times the wait for an agent that
+    /// stops. Only a pause and a query move it.
+    private var clock: UInt64 = 0
+    /// The nanoseconds that each query of the agent's state takes.
+    private var queryTime: UInt64 = 0
+    /// When launchctl was asked to stop the agent, when the last query
+    /// began, and the pauses between the queries.
+    private var (stopRequested, lastQuery, pauses): (UInt64, UInt64, [TimeInterval]) = (0, 0, [])
 
     override func setUpWithError() throws {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
@@ -52,6 +60,8 @@ final class AgentTests: XCTestCase {
                 switch args[0] {
                 case "print":
                     XCTAssertTrue(quiet)
+                    self.lastQuery = self.clock
+                    self.clock += self.queryTime
                     if let status = self.queryStatus { return status }
                     if self.unreadable > 0 {
                         self.unreadable -= 1
@@ -77,6 +87,7 @@ final class AgentTests: XCTestCase {
                     (self.loaded, self.bootedOut) = (true, false)
                     if let status = self.bootstrapStatus { return status }
                 case "bootout":
+                    self.stopRequested = self.clock
                     if self.unreadableAfterRequest > 0 {
                         (self.unreadable, self.unreadableAfterRequest) = (self.unreadableAfterRequest, 0)
                     }
@@ -90,8 +101,14 @@ final class AgentTests: XCTestCase {
             checkPort: { XCTAssertFalse(self.loaded) },
             waitUntilReady: { _, _ in if !self.ready { throw Problem("timeout") } },
             lock: ProcessLock("agent", in: home),
-            // The wait for an agent that stops takes no time here.
-            pause: { XCTAssertEqual($0, 0.2) })
+            // The wait for an agent that stops takes no time here. Queries
+            // that take none are a fifth of a second apart.
+            pause: {
+                if self.queryTime == 0 { XCTAssertEqual($0, 0.2) }
+                self.pauses.append($0)
+                self.clock += UInt64(($0 * 1_000_000_000).rounded())
+            },
+            uptime: { self.clock })
     }
 
     func testAgentLifecycleOnlyRemovesItsOwnFiles() throws {
@@ -319,7 +336,9 @@ final class AgentTests: XCTestCase {
     }
 
     func testInterruptWhileTheAgentAnswersStillEndsTheWait() throws {
-        let service = ScanService(uuid: bridge.uuid) { _, _ in throw Problem("Unexpected scan") }
+        let service = ScanService(uuid: bridge.uuid, loginService: geteuid()) { _, _ in
+            throw Problem("Unexpected scan")
+        }
         // The interrupt arrives during the request that the agent answers,
         // at once or only after the interrupt was noticed.
         for delay in [0, 0.3] {
@@ -561,6 +580,57 @@ final class AgentTests: XCTestCase {
             XCTAssertTrue(loaded)
             XCTAssertEqual(try files.configuration(), bridge)
         }
+    }
+
+    func testWaitForAnAgentThatStopsEndsByTheClockWhateverItsQueriesTake() throws {
+        let agent = agent()
+        try agent.install(bridge)
+        let second: UInt64 = 1_000_000_000
+        let time = UInt64(Agent.stopQueries) * Agent.stopInterval
+        XCTAssertEqual(time, UInt64(AgentFiles.exitTimeout + 5) * second)
+        // launchd takes the request and the agent never ends. Each query is
+        // a launchctl of its own, which takes no time, less than the fifth
+        // of a second between two queries, or more than that.
+        let cases: [(query: UInt64, queries: Int, pause: TimeInterval?)] = [
+            (0, Agent.stopQueries, 0.2), (second / 20, Agent.stopQueries, 0.15),
+            (second / 5, Agent.stopQueries, nil), (second / 2, 70, nil), (7 * second, 5, nil),
+            (40 * second, 1, nil),
+        ]
+        for (query, queries, pause) in cases {
+            (queryTime, lingering, operations, pauses) = (query, .max, [], [])
+            XCTAssertThrowsError(try agent.stop(), "\(query)") {
+                XCTAssertEqual($0 as? Problem, Problem("The AirScan agent is still stopping."))
+            }
+            // No query begins once the time is up, so the wait lasts that
+            // time and what the last query takes. The time of the queries
+            // is not added to that of the pauses.
+            XCTAssertEqual(operations.count, 2 + queries, "\(query)")
+            XCTAssertLessThan(lastQuery, stopRequested + time, "\(query)")
+            XCTAssertLessThanOrEqual(clock, stopRequested + time + query, "\(query)")
+            // A pause makes up the rest of a fifth of a second, and a query
+            // that took that long is followed at once.
+            XCTAssertEqual(pauses.count, pause == nil ? 0 : queries - 1, "\(query)")
+            for length in pauses { XCTAssertEqual(length, pause ?? 0, accuracy: 1e-9, "\(query)") }
+            (lingering, bootedOut, loaded) = (0, false, true)
+        }
+        // The agent is gone by the third query, which ends the wait.
+        (queryTime, lingering, operations) = (second / 2, 2, [])
+        try agent.stop()
+        XCTAssertEqual(operations, ["print", "bootout", "print", "print", "print"])
+        XCTAssertEqual(clock, stopRequested + 3 * second / 2)
+        try agent.start()
+        // A bootout that fails is followed by that wait, and an update that
+        // it ends by a second one before the previous agent is left as it
+        // is. Both end by the clock.
+        bootoutStatus = 5
+        operations = []
+        let began = clock
+        XCTAssertThrowsError(try agent.repair()) {
+            XCTAssertEqual($0 as? Problem, Problem("Cannot stop the AirScan agent."))
+        }
+        XCTAssertEqual(operations.count, 3 + 2 * 70)
+        XCTAssertLessThanOrEqual(clock - began, 2 * (time + second / 2) + second)
+        XCTAssertTrue(loaded)
     }
 
     func testNewAgentThatStopsBehindAFailedBootoutIsStillTakenBack() throws {
@@ -886,6 +956,77 @@ final class AgentTests: XCTestCase {
         XCTAssertTrue(loaded)
         XCTAssertEqual(try files.backupBinary(), Data("previous".utf8))
         XCTAssertTrue(Agent.responds(bridge.uuid, port: port))
+    }
+
+    func testOnlyTheLoginServiceItselfMakesALoadedAgentReady() throws {
+        func listener(of user: uid_t?) throws -> UInt16 {
+            let service = ScanService(uuid: bridge.uuid, loginService: user) { _, _ in
+                throw Problem("Unexpected scan")
+            }
+            return UInt16(try XCTUnwrap(try serve(service.handle).port))
+        }
+        // A bridge in a terminal, the login service of another user, and
+        // this user's. All three answer for the same printer.
+        let foreground = try listener(of: nil)
+        let foreign = try listener(of: geteuid() + 1)
+        let own = try listener(of: geteuid())
+        XCTAssertEqual(Agent.answer(bridge.uuid, port: foreground), .other)
+        XCTAssertEqual(Agent.answer(bridge.uuid, port: foreign), .other)
+        XCTAssertEqual(Agent.answer(bridge.uuid, port: own), .service)
+        XCTAssertEqual(Agent.answer(bridge.uuid, port: own, user: geteuid() + 1), .other)
+        XCTAssertEqual(Agent.answer(UUID(), port: own), .none)
+        for port in [foreground, foreign, own] { XCTAssertTrue(Agent.responds(bridge.uuid, port: port)) }
+        XCTAssertFalse(Agent.responds(UUID(), port: own))
+
+        var agent = agent()
+        try agent.install(bridge)
+        // launchd holds the agent, which keeps failing to take the port that
+        // another bridge has. That bridge does not make the agent ready.
+        for port in [foreground, foreign] {
+            agent.waitUntilReady = { try Agent.waitForBridge($0, cancel: $1, port: port, timeout: 0.2) }
+            operations = []
+            XCTAssertThrowsError(try agent.start(), "\(port)") {
+                XCTAssertTrue("\($0)".contains("Another bridge answers for this printer"), "\($0)")
+            }
+            // An agent that was already loaded is not this command's to stop.
+            XCTAssertEqual(operations, ["print"])
+            XCTAssertTrue(loaded)
+        }
+        // An agent that this command loads is unloaded again, like one that
+        // did not get ready. So is the agent of an installation, which the
+        // other bridge can beat to the port after it was found free.
+        loaded = false
+        agent.checkPort = {}
+        XCTAssertThrowsError(try agent.start())
+        XCTAssertFalse(loaded)
+        XCTAssertThrowsError(try agent.repair()) {
+            XCTAssertTrue("\($0)".contains("Another bridge answers for this printer"), "\($0)")
+        }
+        XCTAssertFalse(loaded)
+        XCTAssertEqual(try files.configuration(), bridge)
+        loaded = true
+        // Nothing that answers for the printer is no bridge at all.
+        agent.waitUntilReady = { try Agent.waitForBridge(UUID(), cancel: $1, port: own, timeout: 0.2) }
+        XCTAssertThrowsError(try agent.start()) {
+            XCTAssertTrue("\($0)".contains("AirScan did not start"), "\($0)")
+        }
+        // The login service itself is ready.
+        agent.waitUntilReady = { try Agent.waitForBridge($0, cancel: $1, port: own, timeout: 5) }
+        operations = []
+        XCTAssertNoThrow(try agent.start())
+        XCTAssertEqual(operations, ["print"])
+        XCTAssertTrue(loaded)
+    }
+
+    func testOnlyAProgramThatLaunchdStartedAsTheAgentIsTheLoginService() {
+        XCTAssertEqual(AgentFiles.loginService(["XPC_SERVICE_NAME": AgentFiles.label]), geteuid())
+        // A terminal, an app, another service and a program without the variable.
+        for name in ["0", "application.com.apple.Terminal.1.2", AgentFiles.label + ".other", ""] {
+            XCTAssertNil(AgentFiles.loginService(["XPC_SERVICE_NAME": name]), name)
+        }
+        XCTAssertNil(AgentFiles.loginService([:]))
+        // The tests are no login service, and neither is a bridge they start.
+        XCTAssertNil(AgentFiles.loginService())
     }
 
     func testRejectForeignPlistAndSymlink() throws {

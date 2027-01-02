@@ -211,11 +211,13 @@ extension ScanFixtures {
     /// An uncompressed TIFF as a scanner writes it: the directory, its longer
     /// values, then the image. `rows` are the rows that the one strip holds,
     /// with a byte count to match. A `tile` is a square of that many pixels.
-    /// `planes` puts each of the three samples in a strip of its own. `edit`
-    /// changes the entries of the directory before they are laid out.
+    /// `planes` puts each of the three samples in a strip of its own. `data`
+    /// are the bytes of each strip or tile, where they are not all the same
+    /// gray. `edit` changes the entries of the directory before they are
+    /// laid out.
     static func tiff(
         width: Int, height: Int, littleEndian: Bool, rows: Int? = nil, tile: Int? = nil, planes: Bool = false,
-        edit: (inout [(tag: Int, type: Int, values: [Int])]) -> Void = { _ in }
+        data: [[UInt8]]? = nil, edit: (inout [(tag: Int, type: Int, values: [Int])]) -> Void = { _ in }
     ) -> Data {
         func bytes(_ value: Int, _ count: Int) -> [UInt8] {
             let big = (0..<count).map { UInt8(value >> (8 * (count - 1 - $0)) & 0xFF) }
@@ -223,7 +225,9 @@ extension ScanFixtures {
         }
         // The size of each strip or tile in bytes.
         let pieces: [Int]
-        if let tile {
+        if let data {
+            pieces = data.map(\.count)
+        } else if let tile {
             let count = ((width + tile - 1) / tile) * ((height + tile - 1) / tile)
             pieces = Array(repeating: 3 * tile * tile, count: count)
         } else if planes {
@@ -273,7 +277,68 @@ extension ScanFixtures {
             }
         }
         file += bytes(0, 4) + longer
-        return Data(file + [UInt8](repeating: 128, count: pieces.reduce(0, +)))
+        return Data(file + (data?.flatMap { $0 } ?? [UInt8](repeating: 128, count: pieces.reduce(0, +))))
+    }
+
+    /// The gray of a pixel in a page whose every row and column differs
+    /// from the ones beside it, so that none can pass for another.
+    static func level(_ x: Int, _ y: Int) -> UInt8 { UInt8(16 + (7 * x + 13 * y) % 200) }
+
+    /// That page as an uncompressed TIFF of a luminance with two color
+    /// differences, both in the middle of their range. `across` and `down`
+    /// are the pixels that share one sample of each difference, which the
+    /// directory gives unless `named` is false. The data comes in blocks:
+    /// the luminance of those pixels, row by row, then the two differences.
+    /// `rows` are the rows of each strip, which otherwise is the only one,
+    /// and a `tile` is a square of that many pixels. `planes` gives each of
+    /// the three samples strips of its own, with a sample for every pixel.
+    static func luminance(
+        width: Int, height: Int, across: Int = 1, down: Int = 1, named: Bool = true, rows: Int? = nil,
+        tile: Int? = nil, planes: Bool = false
+    ) -> Data {
+        /// The bytes of the pixels from a corner on, with one sample of
+        /// the three for each pixel or all of them in blocks.
+        func area(_ x: Int, _ y: Int, _ columns: Int, _ lines: Int, sample: Int? = nil) -> [UInt8] {
+            if let sample {
+                return (0..<lines).flatMap { line in
+                    (0..<columns).map { sample == 0 ? level(x + $0, y + line) : 128 }
+                }
+            }
+            var bytes: [UInt8] = []
+            for top in stride(from: 0, to: lines, by: down) {
+                for left in stride(from: 0, to: columns, by: across) {
+                    for line in 0..<down {
+                        bytes += (0..<across).map { level(x + left + $0, y + top + line) }
+                    }
+                    bytes += [128, 128]
+                }
+            }
+            return bytes
+        }
+        var data: [[UInt8]] = []
+        for sample in planes ? [0, 1, 2] : [nil] {
+            if let tile {
+                for top in stride(from: 0, to: height, by: tile) {
+                    for left in stride(from: 0, to: width, by: tile) {
+                        data.append(area(left, top, tile, tile, sample: sample))
+                    }
+                }
+            } else {
+                let strip = rows ?? height
+                for top in stride(from: 0, to: height, by: strip) {
+                    data.append(area(0, top, width, min(strip, height - top), sample: sample))
+                }
+            }
+        }
+        return tiff(width: width, height: height, littleEndian: true, tile: tile, planes: planes, data: data)
+        {
+            entries in
+            for index in entries.indices {
+                if entries[index].tag == 262 { entries[index].values = [6] }
+                if entries[index].tag == 278, let rows { entries[index].values = [rows] }
+            }
+            if named { entries.append((530, 3, [across, down])) }
+        }
     }
 
     /// A TIFF whose one strip is the given JPEG. The directory says what its
@@ -1645,6 +1710,188 @@ final class OutputTests: XCTestCase {
             XCTAssertEqual(try ScanFixtures.tiff(file, tag: 259).values, [scheme])
             try assertConversion(false, of: file, 300, 300, "\(scheme)")
         }
+    }
+
+    /// The page of `ScanFixtures.level` is taken by every output, and the
+    /// PNG has each pixel where the page has it.
+    private func assertLevels(
+        of reply: Data, _ width: Int, _ height: Int, _ note: String = "", line: UInt = #line
+    ) throws {
+        try assertConversion(true, of: reply, width, height, note, line: line)
+        let settings = try ScanFixtures.settings(width, height, format: .png)
+        guard let page = try? ScanImage.convert(reply, settings: settings) else { return }
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(page as CFData, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        XCTAssertEqual([image.width, image.height], [width, height], note, line: line)
+        // The samples are compared as the file has them, in its own colors.
+        let canvas = try XCTUnwrap(
+            CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: image.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        canvas.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let pixels = try XCTUnwrap(canvas.data).assumingMemoryBound(to: UInt8.self)
+        // The first pixel that is not the gray of its place, if there is one.
+        let wrong = (0..<(width * height)).first { pixel in
+            let level = Int(ScanFixtures.level(pixel % width, pixel / width))
+            return (0..<3).contains { abs(Int(pixels[4 * pixel + $0]) - level) > 3 }
+        }
+        XCTAssertNil(wrong.map { "pixel \($0 % width), \($0 / width)" }, note, line: line)
+    }
+
+    func testUncompressedLuminanceWithColorDifferencesIsSizedByItsSampling() throws {
+        // A luminance for each of 64 × 48 pixels, and one of each color
+        // difference for two of them each way. A block is six bytes, a row
+        // has 32 blocks and the image 24 such rows: 4,608 bytes, where three
+        // samples for every pixel take 9,216.
+        let quarter = ScanFixtures.luminance(width: 64, height: 48, across: 2, down: 2)
+        XCTAssertEqual(try ScanFixtures.tiff(quarter, tag: 279).values, [4608])
+        XCTAssertEqual(try ScanFixtures.tiff(quarter, tag: 530).values, [2, 2])
+        XCTAssertEqual(RasterFile.samples(of: quarter, as: .tiff), .color)
+        try assertLevels(of: quarter, 64, 48)
+        // Two each way is also what a directory without the field means.
+        let unnamed = ScanFixtures.luminance(width: 64, height: 48, across: 2, down: 2, named: false)
+        XCTAssertEqual(unnamed.count, quarter.count - 12)
+        try assertLevels(of: unnamed, 64, 48, "no field")
+        // The strip still has to hold every block of its rows.
+        for missing in [1, 6, 192, 2304, 4608] {
+            let short = try ScanFixtures.tiff(quarter, tag: 279, set: [0: 4608 - missing]).file
+            XCTAssertFalse(RasterFile.isWhole(short, as: .tiff), "\(missing)")
+            try assertConversion(false, of: short, 64, 48, "\(missing)")
+        }
+        try assertConversion(false, of: quarter.dropLast(), 64, 48, "cut")
+        // It is too short for more samples of the color differences.
+        for (across, down) in [(1, 1), (2, 1), (1, 2)] {
+            let other = try ScanFixtures.tiff(quarter, tag: 530, set: [0: across, 1: down]).file
+            XCTAssertFalse(RasterFile.isWhole(other, as: .tiff), "\(across) × \(down)")
+        }
+
+        // Every layout that Image I/O reads, with a last row of blocks that
+        // ends below the image and with several strips, also ones whose rows
+        // end within a block. The three that every decoder reads are held
+        // to their pixels, and the others to the check of the file.
+        let common = [[1, 1], [2, 1], [2, 2]]
+        for factors in common + [[1, 2], [4, 1], [4, 2], [4, 4]] {
+            let (across, down) = (factors[0], factors[1])
+            for (width, height, rows) in [
+                (64, 48, nil), (72, 49, nil), (8, 5, nil), (64, 50, 16), (64, 48, 7),
+            ]
+                as [(Int, Int, Int?)]
+            {
+                let file = ScanFixtures.luminance(
+                    width: width, height: height, across: across, down: down, rows: rows)
+                let note = "\(across) × \(down), \(width) × \(height) in strips of \(rows ?? height)"
+                let (lengths, _) = try ScanFixtures.tiff(file, tag: 279)
+                XCTAssertEqual(lengths.count, (height + (rows ?? height) - 1) / (rows ?? height), note)
+                XCTAssertEqual(RasterFile.samples(of: file, as: .tiff), .color, note)
+                if common.contains(factors) { try assertLevels(of: file, width, height, note) }
+                // Each strip is as long as its blocks, and no byte shorter.
+                for strip in Set([0, lengths.count - 1]) {
+                    let short = try ScanFixtures.tiff(file, tag: 279, set: [strip: lengths[strip] - 1]).file
+                    XCTAssertFalse(RasterFile.isWhole(short, as: .tiff), "\(note), strip \(strip)")
+                }
+            }
+            // The sizes of the blocks: 8 bits for each pixel and 16 for each
+            // block, in rows of 64 pixels.
+            let one = ScanFixtures.luminance(width: 64, height: 48, across: across, down: down)
+            XCTAssertEqual(
+                try ScanFixtures.tiff(one, tag: 279).values, [64 * 48 + 2 * (64 / across) * (48 / down)])
+        }
+    }
+
+    func testLuminanceWithColorDifferencesIsTakenOnlyAsImageIOReadsIt() throws {
+        /// The check of the file refuses it, and so does every output.
+        func assertRefused(_ file: Data, _ width: Int, _ height: Int, _ note: String, line: UInt = #line)
+            throws
+        {
+            XCTAssertFalse(RasterFile.isWhole(file, as: .tiff), note, line: line)
+            try assertConversion(false, of: file, width, height, note, line: line)
+        }
+        // Image I/O takes the rows of such an image as if their pixels were
+        // a multiple of four. The rows of any other width start in the
+        // wrong place, in a page of the right size that it calls complete,
+        // also where every pixel has all of its samples.
+        for (across, down) in [(1, 1), (2, 1), (2, 2)] {
+            for width in [62, 66, 70] {
+                let file = ScanFixtures.luminance(width: width, height: 48, across: across, down: down)
+                try assertRefused(file, width, 48, "\(across) × \(down), \(width) wide")
+            }
+            let fitting = ScanFixtures.luminance(width: 68, height: 48, across: across, down: down)
+            try assertLevels(of: fitting, 68, 48, "\(across) × \(down), 68 wide")
+        }
+        // Red, green and blue of any width are read as they are.
+        for width in [62, 66, 301] {
+            let colors = ScanFixtures.tiff(width: width, height: 48, littleEndian: true)
+            XCTAssertEqual(RasterFile.samples(of: colors, as: .tiff), .color, "\(width)")
+            try assertConversion(true, of: colors, width, 48, "\(width)")
+        }
+        // With four pixels each way, it loses the last block of an odd
+        // number across.
+        for (width, whole) in [(64, true), (72, true), (68, false), (100, false)] {
+            let file = ScanFixtures.luminance(width: width, height: 48, across: 4, down: 4)
+            XCTAssertEqual(RasterFile.isWhole(file, as: .tiff), whole, "\(width)")
+            if !whole { try assertConversion(false, of: file, width, 48, "\(width)") }
+        }
+        // It reads no image that is lower than a block.
+        for (across, down, height) in [(2, 2, 1), (4, 2, 1), (4, 4, 3), (1, 2, 1)] {
+            let file = ScanFixtures.luminance(width: 64, height: height, across: across, down: down)
+            try assertRefused(file, 64, height, "\(across) × \(down), \(height) high")
+        }
+        XCTAssertTrue(
+            RasterFile.isWhole(ScanFixtures.luminance(width: 64, height: 1, across: 2, down: 1), as: .tiff))
+        // Four pixels down share no sample of fewer across. Other factors
+        // than 1, 2 and 4 are none, and a pair has two.
+        let quarter = ScanFixtures.luminance(width: 64, height: 48, across: 2, down: 2)
+        for (across, down) in [(1, 4), (2, 4)] {
+            let file = ScanFixtures.luminance(width: 64, height: 48, across: across, down: down)
+            try assertRefused(file, 64, 48, "\(across) × \(down)")
+        }
+        for (across, down) in [(3, 1), (0, 0), (0, 2), (2, 0), (8, 2), (2, 3)] {
+            let file = try ScanFixtures.tiff(quarter, tag: 530, set: [0: across, 1: down]).file
+            XCTAssertFalse(RasterFile.isWhole(file, as: .tiff), "\(across) × \(down)")
+        }
+        let single = ScanFixtures.tiff(width: 64, height: 48, littleEndian: true) { entries in
+            for index in entries.indices where entries[index].tag == 262 { entries[index].values = [6] }
+            entries.append((530, 3, [1]))
+        }
+        XCTAssertFalse(RasterFile.isWhole(single, as: .tiff))
+        // It reads most sizes of tile as a blank page, and fewer samples
+        // than pixels in a plane of their own as one too.
+        for (across, down) in [(1, 1), (2, 2)] {
+            for tile in [16, 32, 64] {
+                let file = ScanFixtures.luminance(
+                    width: 64, height: 48, across: across, down: down, tile: tile)
+                try assertRefused(file, 64, 48, "\(across) × \(down) in tiles of \(tile)")
+            }
+        }
+        try assertLevels(of: ScanFixtures.luminance(width: 64, height: 48, planes: true), 64, 48, "planes")
+        for (across, down, named) in [(2, 2, true), (2, 1, true), (1, 1, false)] {
+            let file = ScanFixtures.luminance(
+                width: 64, height: 48, across: across, down: down, named: named, planes: true)
+            try assertRefused(file, 64, 48, "\(across) × \(down) in planes, named \(named)")
+        }
+        try assertRefused(
+            ScanFixtures.luminance(width: 66, height: 48, planes: true), 66, 48, "planes, 66 wide")
+        // Three samples of eight bits are a luminance with its differences.
+        let whole = ScanFixtures.luminance(width: 64, height: 48)
+        XCTAssertTrue(RasterFile.isWhole(whole, as: .tiff))
+        XCTAssertFalse(
+            RasterFile.isWhole(
+                try ScanFixtures.tiff(whole, tag: 258, set: [0: 16, 1: 16, 2: 16]).file, as: .tiff))
+        XCTAssertFalse(
+            RasterFile.isWhole(try ScanFixtures.tiff(whole, tag: 277, set: [0: 4]).file, as: .tiff))
+        XCTAssertFalse(
+            RasterFile.isWhole(try ScanFixtures.tiff(whole, tag: 277, set: [0: 1]).file, as: .tiff))
+        // What the directory gives for any other kind of sample changes
+        // nothing: each pixel has all of its samples.
+        let colors = ScanFixtures.tiff(width: 64, height: 48, littleEndian: true) {
+            $0.append((530, 3, [2, 2]))
+        }
+        try assertConversion(true, of: colors, 64, 48, "red, green and blue")
+        let lengths = try ScanFixtures.tiff(colors, tag: 279)
+        XCTAssertEqual(lengths.values, [3 * 64 * 48])
+        try assertConversion(
+            false, of: ScanFixtures.tiff(colors, tag: 279, set: [0: 4608]).file, 64, 48, "a quarter")
     }
 
     func testDamagedSampleCountOfATIFFSizesNothing() throws {

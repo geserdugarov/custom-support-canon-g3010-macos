@@ -11,6 +11,8 @@ struct BridgeReply: Error {
     var contentType: String?
     var data: Data
     var location: String?
+    /// The user whose login service sends the reply, where it is one.
+    var loginService: uid_t?
 
     init(_ status: Int, type: String? = nil, data: Data = Data(), location: String? = nil) {
         self.status = status
@@ -75,11 +77,17 @@ final class ScanService: @unchecked Sendable {
     private var active: String?
     private var stopping = false
 
+    /// `loginService` is the user whose login service this is, and nil for
+    /// a bridge that something else has started. The reply that a command
+    /// asks for to see whether the agent is ready names that user.
     init(
-        uuid: UUID, now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        uuid: UUID, loginService: uid_t? = nil,
+        now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         scan: @escaping Scan
     ) {
-        capabilities = .xml(ESCL.capabilities(uuid: uuid))
+        var capabilities = BridgeReply.xml(ESCL.capabilities(uuid: uuid))
+        capabilities.loginService = loginService
+        self.capabilities = capabilities
         self.now = now
         self.scan = scan
     }

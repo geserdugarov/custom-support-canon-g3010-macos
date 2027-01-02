@@ -66,7 +66,7 @@ dist/g3010 bridge status
 dist/g3010 bridge doctor
 ```
 
-Use `bridge start` and `bridge stop` to control a saved service. After upgrading the app, `bridge doctor --repair` replaces the service executable with the current one, preserves the saved printer identity, restarts it and checks both endpoints. Control-C during `bridge install`, `bridge start` or a repair puts the previous service back before the command ends. `bridge stop` and `bridge uninstall` finish first. A plain `doctor` never repairs anything. No diagnostic command starts a physical scan.
+Use `bridge start` and `bridge stop` to control a saved service. Every bridge uses port 8090, so stop a foreground `bridge run` before you start the service. `bridge start`, `bridge status` and `bridge doctor` say so when another bridge answers in place of the login service. After upgrading the app, `bridge doctor --repair` replaces the service executable with the current one, preserves the saved printer identity, restarts it and checks both endpoints. Control-C during `bridge install`, `bridge start` or a repair puts the previous service back before the command ends. `bridge stop` and `bridge uninstall` finish first. A plain `doctor` never repairs anything. No diagnostic command starts a physical scan.
 
 ## Remove
 

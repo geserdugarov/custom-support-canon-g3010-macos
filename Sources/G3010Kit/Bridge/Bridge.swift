@@ -6,7 +6,7 @@ struct Bridge: Equatable {
 
     func run() throws {
         guard geteuid() != 0 else { throw Problem("Run the scanner bridge as the signed-in user.") }
-        let service = ScanService(uuid: uuid) { settings, cancel in
+        let service = ScanService(uuid: uuid, loginService: AgentFiles.loginService()) { settings, cancel in
             try WSScanner(host: host).scan(settings, cancel: cancel)
         }
         let listener = try LoopbackServer(hostname: Publication.hostname(uuid), handle: service.handle)
@@ -55,7 +55,7 @@ extension Bridge {
             }
             print("Printer: \(saved.host) · \(saved.uuid.uuidString.lowercased())")
             print("Agent: \(try agent.loaded() ? "loaded" : "stopped")")
-            print("AirScan: \(Agent.responds(saved.uuid) ? "ready" : "unavailable")")
+            print("AirScan: \(Agent.answer(saved.uuid).description)")
         default:
             let options = Array(args.dropFirst())
             switch args.first {

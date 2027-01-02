@@ -11,8 +11,10 @@ struct Agent {
     /// An interrupt that the token records ends the wait with an error.
     var waitUntilReady: (UUID, Cancellation) throws -> Void = { try Agent.waitForBridge($0, cancel: $1) }
     var lock = ProcessLock("agent")
-    /// The time between two queries of an agent that launchd is stopping.
+    /// The time until the next query of an agent that launchd is stopping.
     var pause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    /// The nanoseconds of a clock that only runs forward, which times that wait.
+    var uptime: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
     private var domain: String { "gui/\(geteuid())" }
     private var target: String { "\(domain)/\(AgentFiles.label)" }
 
@@ -20,11 +22,17 @@ struct Agent {
     /// or no such service in it. `launchctl error` names both numbers.
     static let absent: Set<Int32> = [112, 113]
 
-    /// How often launchd is asked whether an agent that it is stopping is
-    /// gone, a fifth of a second apart. An agent that is stopping is loaded
-    /// for as long as launchd gives it to exit, which it can need while a
-    /// scan is under way. The queries go on for five seconds longer than
-    /// that, so one wait spans the whole time in which a stopped agent ends.
+    /// The nanoseconds from one query of an agent that launchd is stopping
+    /// to the next: a fifth of a second.
+    static let stopInterval: UInt64 = 200_000_000
+
+    /// How often launchd is asked at most whether an agent that it is
+    /// stopping is gone. An agent that is stopping is loaded for as long as
+    /// launchd gives it to exit, which it can need while a scan is under
+    /// way. The queries go on for five seconds longer than that, so one wait
+    /// spans the whole time in which a stopped agent ends. That time is
+    /// measured by the clock. Queries that take time of their own leave room
+    /// for fewer of them, and not for a longer wait.
     static let stopQueries = 5 * (AgentFiles.exitTimeout + 5)
 
     /// Any other failure of the query says nothing about the agent, which
@@ -49,35 +57,76 @@ struct Agent {
         return try lock.withLock(else: busy, change)
     }
 
-    /// An interrupt that `cancel` records ends the request.
-    static func responds(
-        _ uuid: UUID, port: UInt16 = LoopbackServer.defaultPort, cancel: Cancellation = Cancellation()
-    ) -> Bool {
+    /// What answers for a printer on the port of the bridge.
+    enum Answer: Equatable {
+        /// Nothing, or a service for another printer.
+        case none
+        /// A bridge for the printer that is not this user's login service:
+        /// one that runs in a terminal, or the login service of another
+        /// user. The port is the same for every bridge on this Mac.
+        case other
+        /// The login service of this user, which names itself as such.
+        case service
+
+        var description: String {
+            switch self {
+            case .none: "unavailable"
+            case .other: "answered by another bridge"
+            case .service: "ready"
+            }
+        }
+    }
+
+    /// The UUID of the printer does not tell which bridge answers, because
+    /// every bridge for that printer has it. The login service also names
+    /// the user whose service it is. An interrupt that `cancel` records ends
+    /// the request.
+    static func answer(
+        _ uuid: UUID, port: UInt16 = LoopbackServer.defaultPort, cancel: Cancellation = Cancellation(),
+        user: uid_t = geteuid()
+    ) -> Answer {
         guard
             let url = URL(string: "http://127.0.0.1:\(port)/eSCL/ScannerCapabilities"),
             let response = try? HTTPReceiver(limit: 128 * 1024).load(
                 URLRequest(url: url), timeout: 1, cancel: cancel),
             response.status == 200, let root = try? Element.parse(response.data),
             root.name == "ScannerCapabilities", root.namespace == ESCL.scan,
-            let id = root["UUID"]?.text
-        else { return false }
-        return UUID(uuidString: id) == uuid
+            let id = root["UUID"]?.text, UUID(uuidString: id) == uuid
+        else { return .none }
+        return response.loginService == String(user) ? .service : .other
     }
 
-    /// The agent that answers is ready only for a caller that still waits.
-    /// An interrupt can arrive during the request, which takes up to a
-    /// second, and the answer to that request does not make up for it.
+    /// Whether any bridge answers for the printer, which is all that a
+    /// client of AirScan needs.
+    static func responds(_ uuid: UUID, port: UInt16 = LoopbackServer.defaultPort) -> Bool {
+        answer(uuid, port: port) != .none
+    }
+
+    /// The agent is ready once the login service itself answers. launchd can
+    /// hold an agent that cannot take the port, because another bridge for
+    /// the same printer has it. That bridge answers with the same UUID, and
+    /// is not the agent. The agent that answers is ready only for a caller
+    /// that still waits. An interrupt can arrive during the request, which
+    /// takes up to a second, and the answer to that request does not make up
+    /// for it.
     static func waitForBridge(
-        _ uuid: UUID, cancel: Cancellation, port: UInt16 = LoopbackServer.defaultPort
+        _ uuid: UUID, cancel: Cancellation, port: UInt16 = LoopbackServer.defaultPort,
+        timeout: TimeInterval = 12
     ) throws {
-        let deadline = DispatchTime.now() + 12
+        let deadline = DispatchTime.now() + timeout
+        var last = Answer.none
         while DispatchTime.now() < deadline {
-            let ready = !cancel.cancelled && responds(uuid, port: port, cancel: cancel)
+            if !cancel.cancelled { last = answer(uuid, port: port, cancel: cancel) }
             if cancel.cancelled { throw Problem("Interrupted before AirScan was ready.") }
-            if ready { return }
+            if last == .service { return }
             Thread.sleep(forTimeInterval: 0.25)
         }
-        throw Problem("AirScan did not start. Check Login Items and port \(LoopbackServer.defaultPort).")
+        guard last == .other else {
+            throw Problem("AirScan did not start. Check Login Items and port \(LoopbackServer.defaultPort).")
+        }
+        throw Problem(
+            "Another bridge answers for this printer on port \(port) in place of the login service. "
+                + "Stop it and try again. After an upgrade, run g3010 bridge doctor --repair.")
     }
 
     private func unload() throws {
@@ -131,14 +180,23 @@ struct Agent {
     /// so a query that still finds it says only that it is not gone yet, and
     /// a query that fails says nothing about it. The next query follows
     /// either. The result is false when the last one still found the agent.
+    /// A query is a launchctl of its own and takes time too. The next one is
+    /// due a fifth of a second after this one began, and at once where this
+    /// one took longer. None begins after the time is up, so the wait lasts
+    /// that time and what the last query still takes to answer.
     private func gone() throws -> Bool {
+        let end = uptime() + UInt64(Self.stopQueries) * Self.stopInterval
         var failure: Error?
-        for _ in 0..<Self.stopQueries {
+        while true {
+            let asked = uptime()
             do {
                 if try !loaded() { return true }
                 failure = nil
             } catch { failure = error }
-            pause(0.2)
+            let now = uptime()
+            let next = max(asked + Self.stopInterval, now)
+            guard next < end else { break }
+            if next > now { pause(TimeInterval(next - now) / 1_000_000_000) }
         }
         if let failure { throw failure }
         return false
@@ -272,6 +330,9 @@ struct Agent {
             // or by a signal. A bootstrap that fails is therefore taken back
             // like an agent that did not get ready.
             if !running { try bootstrap() }
+            // An agent that launchd already holds has the port, unless
+            // another bridge took it first. The wait is for the agent itself
+            // to answer, so that bridge does not pass for it.
             try waitUntilReady(bridge.uuid, cancel)
         } catch let original {
             // KeepAlive would keep relaunching an agent that never got ready.

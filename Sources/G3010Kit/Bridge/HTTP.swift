@@ -112,6 +112,9 @@ struct HTTPReader {
 }
 
 extension BridgeReply {
+    /// The field in which the login service names the user that it runs for.
+    static let loginServiceField = "G3010-Login-Service"
+
     var headers: Data {
         let reason =
             [
@@ -125,6 +128,7 @@ extension BridgeReply {
         ]
         if let location { lines.append("Location: \(location)") }
         if let contentType { lines.append("Content-Type: \(contentType)") }
+        if let loginService { lines.append("\(Self.loginServiceField): \(loginService)") }
         if status == 503 { lines.append("Retry-After: 2") }
         return Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
     }

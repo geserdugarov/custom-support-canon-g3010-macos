@@ -12,6 +12,16 @@ struct AgentFiles {
     var agents: URL { home.appendingPathComponent("Library/LaunchAgents") }
     var plist: URL { agents.appendingPathComponent(Self.label + ".plist") }
 
+    /// The user whose login service this process is, and nil for a program
+    /// that something else has started, like a bridge in a terminal. launchd
+    /// names the service that it starts a program as in this variable, which
+    /// is the label of the agent here and of no other program.
+    static func loginService(
+        _ environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> uid_t? {
+        environment["XPC_SERVICE_NAME"] == label ? geteuid() : nil
+    }
+
     private func definition(_ bridge: Bridge) -> [String: Any] {
         [
             "Label": Self.label,

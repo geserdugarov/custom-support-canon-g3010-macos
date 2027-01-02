@@ -108,6 +108,27 @@ final class ScannerTests: XCTestCase {
         XCTAssertEqual(device.calls.count, 6)
     }
 
+    func testBusyStatusWithAnEmptyPackageIsTriedAgainLikeAFault() throws {
+        // The scanner answers a new job with HTTP 503 and no body, under the
+        // type of the packages that it sends otherwise.
+        let package = "multipart/related; type=\"application/xop+xml\"; boundary=Example42"
+        device.control = {
+            $0.status == 500 ? HTTPReply(status: 503, contentType: package, data: Data()) : $0
+        }
+        device.creationErrors = 2
+        let output = try scanner.read(ScanSettings(), cancel: Cancellation())
+        XCTAssertEqual(output.bytes, Data([27, 0, 255]))
+        let attempt = ["GetScannerElementsRequest", "CreateScanJobRequest"]
+        XCTAssertEqual(device.calls, attempt + attempt + attempt + ["RetrieveImageRequest"])
+        // It stays busy, and the caller learns that it can try again later.
+        device.calls = []
+        device.creationErrors = 8
+        XCTAssertThrowsError(try scanner.read(ScanSettings(), cancel: Cancellation())) {
+            XCTAssertTrue($0 is ScannerBusy, "\($0)")
+        }
+        XCTAssertEqual(device.calls, attempt + attempt + attempt)
+    }
+
     func testWholeMediaIsCroppedUsingThePhysicalPlatenEdges() throws {
         let settings = try ScanSettings(
             format: .png, region: ScanRegion(x: 300, y: 300, width: 2251, height: 3208))
@@ -267,6 +288,9 @@ final class ScannerTests: XCTestCase {
             (region(nil, nil, "2000", 3000), false), (region(1000, 500, "1000", 3000), false),
             (region(1000, 500, "2000", 1500), false), (region(0, 0, "8500", 11680), false),
             (region(1000, 500, "wide", 3000), false), (kept + kept, false),
+            // An area without a width or a height is no part of the page.
+            (region(1000, 500, "0", 3000), false), (region(1000, 500, "2000", 0), false),
+            (region(0, 0, "0", 0), false),
         ]
         for (reported, accepted) in cases {
             device.calls = []
@@ -368,6 +392,73 @@ final class ScannerTests: XCTestCase {
         for (width, accepted) in [(875, true), (872, true), (871, false)] {
             assertRetrieval(accepted, of: settings, front: region(width, 93))
         }
+    }
+
+    func testEmptyReportedRegionOfASelectionOfOnePixelCancelsBeforeRetrieval() throws {
+        // One pixel across at 300 dpi is 3 mils in the ticket, and the
+        // scanner's own pixel grid can move an edge by as much. That makes
+        // the region a pixel narrower at most, and never empty.
+        let column = try ScanSettings(region: ScanRegion(x: 300, y: 150, width: 1, height: 900))
+        func region(_ x: Int, _ y: Int, _ width: Int, _ height: Int) -> String {
+            """
+            <ScanRegion>
+            <ScanRegionXOffset>\(x)</ScanRegionXOffset><ScanRegionYOffset>\(y)</ScanRegionYOffset>
+            <ScanRegionWidth>\(width)</ScanRegionWidth><ScanRegionHeight>\(height)</ScanRegionHeight>
+            </ScanRegion>
+            """
+        }
+        for (width, accepted) in [(3, true), (6, true), (1, true), (0, false), (7, false)] {
+            assertRetrieval(accepted, of: column, front: region(1000, 500, width, 3000))
+        }
+        let row = try ScanSettings(region: ScanRegion(x: 300, y: 150, width: 600, height: 1))
+        for (height, accepted) in [(3, true), (1, true), (0, false)] {
+            assertRetrieval(accepted, of: row, front: region(1000, 500, 2000, height))
+        }
+        // Input media without a region is held to the same. This selection
+        // lies at the origin, where it is its own media, on a bed that takes
+        // a document of that size.
+        device.configuration = Fixture.configuration.replacingOccurrences(
+            of: "<Width>10</Width><Height>10</Height>", with: "<Width>1</Width><Height>1</Height>")
+        let corner = try ScanSettings(region: ScanRegion(width: 1, height: 900))
+        func media(_ width: Int, _ height: Int) -> String {
+            """
+            <InputSize><InputMediaSize><Width>\(width)</Width><Height>\(height)</Height></InputMediaSize>
+            </InputSize>
+            """
+        }
+        for (width, height, accepted) in [(3, 3000, true), (0, 3000, false), (3, 0, false), (0, 0, false)] {
+            assertRetrieval(accepted, of: corner, document: media(width, height))
+        }
+    }
+
+    func testFormatThatTheConverterCannotReadCancelsBeforeRetrieval() throws {
+        // The ticket asks for a format without insisting on it, and the
+        // scanner reports the one that it will send. Any raster that a
+        // ticket can ask for is a page, also another one than it asked for.
+        for format in ScannerProfile.rasters + [" png\n"] {
+            assertRetrieval(true, of: try ScanSettings(), document: "<Format>\(format)</Format>")
+        }
+        XCTAssertEqual(
+            ScannerProfile.rasters,
+            ["jfif", "exif", "png", "tiff-single-uncompressed", "tiff-single-jpeg-tn2"])
+        // A document, a fax or several pages in one file are none.
+        let others = [
+            "pdf-a", "xps", "dib", "jbig", "jpeg2k", "tiff-single-g4", "tiff-single-g3mh",
+            "tiff-multi-uncompressed", "tiff-multi-jpeg-tn2", "PNG", "jpeg", "",
+        ]
+        for format in others {
+            assertRetrieval(false, of: try ScanSettings(), document: "<Format>\(format)</Format>")
+        }
+        // A format that cannot be read is none to go on with.
+        for unreadable in [
+            "<Format/>", "<Format><x>png</x></Format>", "<Format>png</Format><Format>png</Format>",
+            "<o:Format xmlns:o=\"urn:other\">png</o:Format>",
+        ] {
+            assertRetrieval(false, of: try ScanSettings(), document: unreadable)
+        }
+        // The other settings are still held to the ticket.
+        assertRetrieval(
+            false, of: try ScanSettings(), document: "<Format>png</Format><Rotation>90</Rotation>")
     }
 
     /// A job with these final parameters is retrieved, or cancelled first.

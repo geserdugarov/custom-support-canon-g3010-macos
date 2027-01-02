@@ -102,6 +102,34 @@ final class WSScanTests: XCTestCase {
         XCTAssertThrowsError(try MTOM(complete.data, type: "multipart/related"))
     }
 
+    func testPartsThatDeclareTheirBytesAsTheyAreNeedNoDecoding() throws {
+        // 7bit, 8bit and binary all say that the bytes of a part are the
+        // content itself. 7bit is also what a part without the field has.
+        let plain = Fixture.reply(.create, Fixture.job)
+        for encoding in ["7bit", "7BIT", "8bit", "binary", "Binary"] {
+            let created = try WSOperation.create.response(Fixture.related(plain, encoding: encoding))
+            XCTAssertEqual(try WSJob(created.0).id, 17, encoding)
+            // A fault in such a part is still read, and a busy scanner busy.
+            let busy = Fixture.related(Fixture.soap(Fixture.busy, status: 500), encoding: encoding)
+            XCTAssertThrowsError(try WSOperation.create.response(busy), encoding) {
+                XCTAssertTrue($0 is ScannerBusy, "\($0)")
+            }
+        }
+        // The SOAP part of a page can declare it as well.
+        let binary = Data([255, 216, 0, 255, 217])
+        let page = try WSOperation.retrieve.response(Fixture.multipart(binary, encoding: "7bit"))
+        XCTAssertEqual(try page.1?.resolve(page.0), binary)
+        // An encoding that changes the bytes would have to be undone.
+        for encoding in ["base64", "quoted-printable", "x-uuencode", "7bit, binary", ""] {
+            let encoded = Fixture.related(plain, encoding: encoding)
+            XCTAssertThrowsError(try MTOM(encoded.data, type: encoded.contentType), encoding) {
+                XCTAssertEqual($0 as? Problem, Problem("Malformed WS-Scan multipart response."))
+            }
+            let image = Fixture.multipart(binary, encoding: encoding)
+            XCTAssertThrowsError(try MTOM(image.data, type: image.contentType), encoding)
+        }
+    }
+
     func testMultipartReplyOfTheEnvelopeAloneIsReadLikeAPlainOne() throws {
         // The settings of the scanner and a new job, neither with an image.
         let query = try WSOperation.query.response(
@@ -197,6 +225,26 @@ final class WSScanTests: XCTestCase {
             XCTAssertThrowsError(try WSOperation.create.response(Fixture.soap(Fixture.busy, status: status)))
             {
                 XCTAssertTrue($0 is ScannerBusy)
+            }
+        }
+        // A busy scanner can answer with its status and nothing else, also
+        // under the type of a package, which then has no part to read.
+        let package = "multipart/related; type=\"application/xop+xml\"; boundary=Example42"
+        for type in [package, "multipart/related", "application/soap+xml", "text/html", ""] {
+            for body in [Data(), Data("Service Unavailable".utf8), Data("--Example42".utf8)] {
+                let busy = HTTPReply(status: 503, contentType: type, data: body)
+                for operation in [WSOperation.query, .create, .retrieve, .cancel] {
+                    XCTAssertThrowsError(try operation.response(busy), type) {
+                        XCTAssertTrue($0 is ScannerBusy, "\($0)")
+                    }
+                }
+            }
+            // Any other status with such a body is no reply to go on with.
+            for status in [200, 500, 502] {
+                let empty = HTTPReply(status: status, contentType: type, data: Data())
+                XCTAssertThrowsError(try WSOperation.create.response(empty), "\(status) \(type)") {
+                    XCTAssertFalse($0 is ScannerBusy, "\($0)")
+                }
             }
         }
         XCTAssertThrowsError(try WSOperation.query.response(Fixture.reply(.create, Fixture.job)))

@@ -197,9 +197,20 @@ final class ServiceTests: XCTestCase {
             XCTAssertEqual(settings.color, .gray)
             return Data([0, 1, 2])
         }
-        let reply = service.handle(BridgeRequest(method: "GET", path: "/eSCL/ScannerCapabilities"))
+        let capabilities = BridgeRequest(method: "GET", path: "/eSCL/ScannerCapabilities")
+        let reply = service.handle(capabilities)
         let xml = try Element.parse(reply.data)
         XCTAssertEqual(xml["UUID"]?.text, uuid.uuidString.lowercased())
+        // Only the login service names the user that it runs for, in the
+        // reply that tells a command whether the agent is ready.
+        XCTAssertNil(reply.loginService)
+        XCTAssertFalse(String(decoding: reply.headers, as: UTF8.self).contains("G3010-Login-Service"))
+        let agent = ScanService(uuid: uuid, loginService: 501) { _, _ in Data() }
+        let named = agent.handle(capabilities)
+        XCTAssertEqual(named.data, reply.data)
+        XCTAssertTrue(
+            String(decoding: named.headers, as: UTF8.self).contains("\r\nG3010-Login-Service: 501\r\n"))
+        XCTAssertNil(agent.handle(status).loginService)
         XCTAssertEqual(xml["Platen"]?["PlatenInputCaps"]?["MaxHeight"]?.text, "3508")
         let job = service.handle(ScanFixtures.post)
         XCTAssertEqual(job.status, 201)

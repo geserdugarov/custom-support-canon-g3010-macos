@@ -110,7 +110,8 @@ final class HTTPReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendable 
             reply = HTTPReply(
                 status: response.statusCode,
                 contentType: response.value(forHTTPHeaderField: "Content-Type") ?? "", data: data,
-                location: response.value(forHTTPHeaderField: "Location"))
+                location: response.value(forHTTPHeaderField: "Location"),
+                loginService: response.value(forHTTPHeaderField: BridgeReply.loginServiceField))
         }
     }
 }

@@ -154,7 +154,9 @@ enum RasterFile {
     /// A TIFF directory names where its longer values and the strips or tiles
     /// of the image are. All of them have to lie within the file, and there
     /// have to be as many as the image has. Rows that are not compressed have
-    /// a known size, which each strip or tile has to hold. A strip or tile of
+    /// a known size, which each strip or tile has to hold. A luminance with
+    /// two color differences can have fewer of those than pixels, and its
+    /// strips are smaller by that much. A strip or tile of
     /// JPEG data is a JPEG of its own and is followed like one, through every
     /// block of its rows. Its samples have the eight bits that the directory
     /// gives them, and the sampling factors that go with what the directory
@@ -240,9 +242,41 @@ enum RasterFile {
         let whole: Bool
         switch lists[compression]?.first ?? 1 {
         case 1:
+            // The pixels across and down that share one sample of each
+            // color difference. Every other kind of sample comes one for a
+            // pixel, whatever the directory gives.
+            var block = (across: 1, down: 1)
+            if meaning == 6 {
+                // A luminance with two color differences, the value 6, has
+                // one of each difference for as many pixels as the directory
+                // gives, and for two each way where it gives none. The data
+                // comes in blocks: the luminance of those pixels, row by
+                // row, then the two differences. Image I/O reads only some
+                // of these files. It takes the rows of an image as if their
+                // pixels were a multiple of four, so the rows of any other
+                // width start in the wrong place, also where every pixel has
+                // all three samples. It reads most sizes of tile as a blank
+                // page. It reads neither a block of four pixels down and
+                // fewer across nor, with a plane for each sample, any
+                // differences that are fewer than the pixels. With four
+                // pixels each way it loses the last block of an odd number
+                // across, and an image that is lower than one block stays
+                // blank. It calls each of these pages complete.
+                let factors = lists[subsampling] ?? [2, 2]
+                let read = [[1, 1], [2, 1], [1, 2], [2, 2], [4, 1], [4, 2], [4, 4]]
+                guard !tiled, depths == [8, 8, 8], read.contains(factors), lines >= factors[1],
+                    planes.count == 1 || factors == [1, 1], columns % (factors == [4, 4] ? 8 : 4) == 0
+                else { return nil }
+                block = (factors[0], factors[1])
+            }
+            // Besides the samples of one pixel, a block has the luminance of
+            // its other pixels. Its last rows can lie below the strip.
+            let extra = (block.across * block.down - 1) * depths[0]
             whole = planes.enumerated().allSatisfy { plane, depth in
-                (0..<pieces).allSatisfy { piece in
-                    lengths[plane * pieces + piece] >= rows(piece) * ((across * depth + 7) / 8)
+                // The bytes of one row of blocks in this plane.
+                let row = (across / block.across * (depth + extra) + 7) / 8
+                return (0..<pieces).allSatisfy { piece in
+                    lengths[plane * pieces + piece] >= (rows(piece) + block.down - 1) / block.down * row
                 }
             }
         case 7:

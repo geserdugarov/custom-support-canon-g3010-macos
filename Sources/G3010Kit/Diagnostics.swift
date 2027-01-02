@@ -76,11 +76,13 @@ enum Diagnostics {
         } else {
             saved = try agent.requireInstalled()
         }
+        // A loaded agent is well only if it is the one that answers. Another
+        // bridge for the same printer can hold the port in its place.
         let loaded = try agent.loaded()
-        let ready = Agent.responds(saved.uuid)
-        print("Login service \(loaded ? "loaded" : "stopped") · AirScan \(ready ? "ready" : "unavailable")")
+        let answer = Agent.answer(saved.uuid)
+        print("Login service \(loaded ? "loaded" : "stopped") · AirScan \(answer.description)")
         try scanner(saved.host)
-        guard loaded && ready else {
+        guard loaded && answer == .service else {
             throw Problem("Run g3010 bridge start, or g3010 bridge doctor --repair to reinstall the service.")
         }
     }

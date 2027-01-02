@@ -57,7 +57,10 @@ struct MTOM {
                 switch fields[0].lowercased() {
                 case "content-id": id = Self.identifier(value)
                 case "content-transfer-encoding":
-                    guard ["binary", "8bit"].contains(value.lowercased()) else { throw malformed }
+                    // These three leave the bytes of a part as they are, and
+                    // 7bit is what a part without the field has. Any other
+                    // encoding would have to be undone, which nothing does.
+                    guard ["7bit", "8bit", "binary"].contains(value.lowercased()) else { throw malformed }
                 default: break
                 }
             }

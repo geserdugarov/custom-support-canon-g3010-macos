@@ -28,11 +28,13 @@ enum WSOperation: String {
     }
 
     func response(_ reply: HTTPReply) throws -> (Element, MTOM?) {
+        // A busy scanner says so with its status alone. What it sends with
+        // that can be empty, also where it is announced as a package.
+        if reply.status == 503 { throw ScannerBusy() }
         let multipart = reply.contentType.lowercased().hasPrefix("multipart/related")
         let parts = multipart ? try MTOM(reply.data, type: reply.contentType) : nil
         let message = parts?.envelope ?? reply.data
         let isSuccess = (200...299).contains(reply.status)
-        if reply.status == 503 { throw ScannerBusy() }
         guard let root = try? Element.parse(message), root.name == "Envelope",
             root.namespace == Self.soap, let body = try? root.required("Body")
         else {
@@ -61,6 +63,8 @@ struct HTTPReply: Sendable {
     let contentType: String
     let data: Data
     var location: String?
+    /// The user whose login service answered, where a bridge names one.
+    var loginService: String?
 }
 
 struct ScannerBusy: Error, CustomStringConvertible {
@@ -140,6 +144,12 @@ struct WSTicket {
     func validateFinalParameters(in response: Element) throws -> ScanFrame? {
         // MustHonor covers devices that omit the final parameters.
         guard let final = try response.optional("DocumentFinalParameters") else { return nil }
+        // The ticket does not insist on its format, so the scanner can choose
+        // another. The converter reads the rasters that a ticket asks for,
+        // and a page in any other format would be scanned for nothing.
+        if final["Format"] != nil, try !ScannerProfile.rasters.contains(final.scalar("Format").text) {
+            throw Problem("The scanner chose a file format that is unsupported.")
+        }
         // The converter has no geometry for a resized or turned page.
         if let scaling = try final.optional("Scaling") {
             guard try scaling.number("ScalingWidth") == 100, try scaling.number("ScalingHeight") == 100
@@ -187,6 +197,12 @@ struct WSTicket {
                 width: input.number("Width"), height: input.number("Height"), unitsPerInch: 1000)
         } else {
             return nil
+        }
+        // An area without a width or a height holds no page. The pixel that
+        // an edge can move by would otherwise allow it for a selection that
+        // is itself no wider than that.
+        guard used.width > 0, used.height > 0 else {
+            throw Problem("The scanner changed the requested scan area.")
         }
         // The scanner's own pixel grid can move an edge by one pixel.
         let pixel = 1000 / dpi
@@ -240,6 +256,9 @@ struct ScannerProfile: Equatable {
     static let query = """
         <w:RequestedElements><w:Name>w:ScannerConfiguration</w:Name></w:RequestedElements>
         """
+    /// The WS-Scan formats of one page that the converter reads, in the
+    /// order in which a ticket prefers them.
+    static let rasters = ["jfif", "exif", "png", "tiff-single-uncompressed", "tiff-single-jpeg-tn2"]
     let platen: Platen
     let resolutions: [Int]
     let colors: [ScanColor]
@@ -272,8 +291,7 @@ struct ScannerProfile: Equatable {
         colors = ScanColor.allCases.filter { modes.contains($0.protocolName) }
         let supported = try config.required("DeviceSettings").required("FormatsSupported")
             .elements("FormatValue").map(\.text)
-        formats = ["jfif", "exif", "png", "tiff-single-uncompressed", "tiff-single-jpeg-tn2"]
-            .filter(supported.contains)
+        formats = Self.rasters.filter(supported.contains)
         guard !resolutions.isEmpty, !colors.isEmpty, !formats.isEmpty else {
             throw Problem("The scanner offers no compatible flatbed settings.")
         }

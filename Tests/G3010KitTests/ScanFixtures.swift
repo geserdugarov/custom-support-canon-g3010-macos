@@ -45,6 +45,11 @@ enum ScanFixtures {
         Data("--Example42\r\n\(id.map { "Content-ID: \($0)\r\n" } ?? "")\(field)\r\n\r\n".utf8)
     }
 
+    /// The fields of a SOAP part, which can say how its bytes are encoded.
+    private static func control(_ encoding: String?) -> String {
+        "Content-Type: application/xop+xml" + (encoding.map { "\r\nContent-Transfer-Encoding: \($0)" } ?? "")
+    }
+
     /// The `start` parameter of a package that names its SOAP part.
     private static func root(_ start: String?) -> String { start.map { " start=\"\($0)\";" } ?? "" }
 
@@ -52,9 +57,9 @@ enum ScanFixtures {
     /// device can send where no image follows. The part has the Content-ID
     /// `id`, and the package names `start` as its SOAP part.
     static func related(
-        _ reply: HTTPReply, start: String? = "<control>", id: String? = "<control>"
+        _ reply: HTTPReply, start: String? = "<control>", id: String? = "<control>", encoding: String? = nil
     ) -> HTTPReply {
-        var data = part(id, "Content-Type: application/xop+xml")
+        var data = part(id, control(encoding))
         data += reply.data
         data += Data("\r\n--Example42--\r\n".utf8)
         return HTTPReply(
@@ -67,12 +72,12 @@ enum ScanFixtures {
     /// and the image has `page`, and the package names `start`.
     static func multipart(
         _ image: Data, reference: String = "page%40device", control: String? = "<control>",
-        start: String? = "<control>", page: String? = "<page@device>"
+        start: String? = "<control>", page: String? = "<page@device>", encoding: String? = nil
     ) -> HTTPReply {
         let include = """
             <ScanData><x:Include xmlns:x="http://www.w3.org/2004/08/xop/include" href="cid:\(reference)"/></ScanData>
             """
-        var data = part(control, "Content-Type: application/xop+xml")
+        var data = part(control, Self.control(encoding))
         data += reply(.retrieve, include).data
         data += Data("\r\n".utf8) + part(page, "Content-Transfer-Encoding: binary")
         data += image
