@@ -102,21 +102,27 @@ struct AgentFiles {
     /// definition that is not known here ends this like `configuration`.
     func installation() throws -> Installation? {
         guard let bridge = try configuration() else { return nil }
-        let program = try inspect(binary).map { info in
-            [
-                Int64(info.st_dev), Int64(bitPattern: info.st_ino), info.st_size,
-                Int64(info.st_mtimespec.tv_sec), Int64(info.st_mtimespec.tv_nsec),
-            ]
-        }
-        return Installation(bridge: bridge, program: program)
+        return Installation(bridge: bridge, program: try inspect(binary).map(mark))
+    }
+
+    /// What tells a file from one that took its place or that was written
+    /// again: where it is kept, its size and when it was last written.
+    private func mark(_ info: stat) -> [Int64] {
+        [
+            Int64(info.st_dev), Int64(bitPattern: info.st_ino), info.st_size,
+            Int64(info.st_mtimespec.tv_sec), Int64(info.st_mtimespec.tv_nsec),
+        ]
     }
 
     /// The two files of an agent. An installation that fails has replaced
     /// both of them, only the first or neither.
     enum Part: CaseIterable { case binary, plist }
 
-    /// `replaced` gets each file once the new one is in its place.
-    func install(_ bridge: Bridge, executable: Data, replaced: (Part) -> Void = { _ in }) throws {
+    private func file(_ part: Part) -> URL { part == .binary ? binary : plist }
+
+    /// `replaced` gets each file once the new one is in its place, with
+    /// what tells that file from one that takes its place later.
+    func install(_ bridge: Bridge, executable: Data, replaced: (Part, [Int64]) -> Void = { _, _ in }) throws {
         for folder in [agents, support] {
             if try !exists(folder, directory: true) {
                 try FileManager.default.createDirectory(
@@ -124,10 +130,16 @@ struct AgentFiles {
                     attributes: [.posixPermissions: 0o700])
             }
         }
-        try replace(binary, data: executable, mode: 0o700)
-        replaced(.binary)
-        try replace(plist, data: encoded(bridge), mode: 0o600)
-        replaced(.plist)
+        replaced(.binary, try replace(binary, data: executable, mode: 0o700))
+        replaced(.plist, try replace(plist, data: encoded(bridge), mode: 0o600))
+    }
+
+    /// Whether each of the given files is still the one that an
+    /// installation put in its place, by what `install` told of it. A file
+    /// that is gone, that another file took the place of or that was
+    /// written again is not.
+    func holds(_ placed: [Part: [Int64]]) throws -> Bool {
+        try placed.allSatisfy { part, placed in try inspect(file(part)).map(mark) == placed }
     }
 
     /// Put back the given files, or remove those that were not there. A file
@@ -166,12 +178,20 @@ struct AgentFiles {
         if try exists(file), unlink(file.path) != 0 { throw Problem("Cannot remove \(file.path).") }
     }
 
-    private func replace(_ file: URL, data: Data, mode: mode_t) throws {
+    /// The result tells the new file from any other. It is read before the
+    /// file gets its name, which changes none of it, so it is the file
+    /// that was written here and not one that took the name since.
+    @discardableResult
+    private func replace(_ file: URL, data: Data, mode: mode_t) throws -> [Int64] {
         let stage = file.deletingLastPathComponent().appendingPathComponent(".g3010-\(UUID().uuidString)")
         try data.write(to: stage, options: .withoutOverwriting)
-        guard chmod(stage.path, mode) == 0, rename(stage.path, file.path) == 0 else {
+        var written = stat()
+        guard chmod(stage.path, mode) == 0, lstat(stage.path, &written) == 0,
+            rename(stage.path, file.path) == 0
+        else {
             unlink(stage.path)
             throw Problem("Cannot update \(file.path).")
         }
+        return mark(written)
     }
 }

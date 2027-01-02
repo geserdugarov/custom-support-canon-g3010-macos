@@ -63,6 +63,8 @@ extension Bridge {
             try Diagnostics.bridge(agent: agent, repair: args.contains("--repair"))
         case ["status"]:
             guard let saved = try agent.files.configuration() else {
+                // launchd keeps an agent that it has loaded without its files.
+                if try agent.loaded() { throw agent.stray }
                 print("AirScan login service not installed.")
                 return
             }

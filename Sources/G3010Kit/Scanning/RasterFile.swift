@@ -20,11 +20,19 @@ enum RasterFile {
     /// What the pixels of a whole file are made of. None for a file that is
     /// not whole.
     static func samples(of bytes: Data, as type: UTType) -> Samples? {
+        contents(of: bytes, as: type)?.samples
+    }
+
+    /// What a whole file holds: what its pixels are made of, and the dots
+    /// per inch across and down that it states in the JFIF header of a
+    /// JPEG, which Image I/O does not always report. None for a file that
+    /// is not whole.
+    static func contents(of bytes: Data, as type: UTType) -> (samples: Samples, density: [Double])? {
         bytes.withUnsafeBytes { file in
             switch type {
             case .jpeg: jpeg(file)
-            case .png: png(file)
-            case .tiff: tiff(file)
+            case .png: png(file).map { ($0, []) }
+            case .tiff: tiff(file).map { ($0, []) }
             default: nil
             }
         }

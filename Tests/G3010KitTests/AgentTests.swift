@@ -1060,6 +1060,255 @@ final class AgentTests: XCTestCase {
         XCTAssertNil(try files.configuration())
     }
 
+    func testAgentWhoseFilesChangeDuringAnInstallationIsNotWrittenOver() throws {
+        // The lock keeps the other commands of this tool out, and nothing
+        // else. The previous agent takes up to half a minute to stop, and
+        // so does a new one that did not get ready. Files that something
+        // else puts in the place of the agent's meanwhile are not the ones
+        // that were found, or the ones that the installation wrote. They
+        // are neither written over nor removed.
+        var agent = agent()
+        let launch = agent.launch
+        let fm = FileManager.default
+        let program = Data("first version".utf8)
+        try Data("other version".utf8).write(to: payload)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: payload.path)
+        /// What something else does to the files while an agent stops: the
+        /// previous one first, then the new one that is taken back.
+        var meanwhile: [() throws -> Void] = []
+        agent.launch = { args, quiet in
+            let status = try launch(args, quiet)
+            if args[0] == "bootout", !meanwhile.isEmpty { try meanwhile.removeFirst()() }
+            return status
+        }
+        /// A file with other contents in the place of another, as a tool
+        /// puts it there that writes a file whole before it names it.
+        func exchange(_ file: URL, for contents: Data) throws {
+            let staged = file.deletingLastPathComponent().appendingPathComponent("staged")
+            try contents.write(to: staged)
+            XCTAssertEqual(rename(staged.path, file.path), 0)
+        }
+        /// The agent as it was installed, running or not.
+        func installed(running: Bool = true) throws {
+            try? fm.removeItem(at: files.plist)
+            try? fm.removeItem(at: files.binary)
+            try files.install(bridge, executable: program)
+            (loaded, ready, operations) = (running, true, [])
+        }
+        let changed = Problem(
+            "The files of the AirScan agent changed during the installation. Leaving them untouched.")
+        let unknown = Problem("Unrecognized LaunchAgent at \(files.plist.path). Leaving it untouched.")
+        let stopped = " The agent that was running stays stopped."
+        let foreign = try PropertyListSerialization.data(
+            fromPropertyList: ["Label": AgentFiles.label, "ProgramArguments": ["/usr/bin/true"]],
+            format: .xml, options: 0)
+        let other = Bridge(host: try PrinterHost("new.local"), uuid: UUID())
+
+        // Another tool puts its own definition in the place of the agent's
+        // while the previous agent stops. A repair would write the saved
+        // printer over it. It stays, with the agent stopped, and nothing
+        // is started from it.
+        try installed()
+        meanwhile = [{ try exchange(self.files.plist, for: foreign) }]
+        XCTAssertThrowsError(try agent.repair()) {
+            XCTAssertEqual($0 as? Problem, Problem("\(unknown)" + stopped))
+        }
+        XCTAssertEqual(operations, ["print", "print", "bootout", "print"])
+        XCTAssertFalse(loaded)
+        XCTAssertEqual(try Data(contentsOf: files.plist), foreign)
+        XCTAssertEqual(try Data(contentsOf: files.binary), program)
+
+        // A definition of this tool for another printer is not the agent
+        // that was found either, and neither is another program: a file
+        // that took the place of the first one, one that was written
+        // again, and none.
+        let stamp = Date(timeIntervalSinceNow: 3600)
+        let changes: [(String, () throws -> Void)] = [
+            ("definition", { try exchange(self.files.plist, for: self.files.encoded(other)) }),
+            ("exchanged", { try exchange(self.files.binary, for: program) }),
+            ("longer", { try Data("another version".utf8).write(to: self.files.binary) }),
+            (
+                "later",
+                { try fm.setAttributes([.modificationDate: stamp], ofItemAtPath: self.files.binary.path) }
+            ),
+            ("removed", { try fm.removeItem(at: self.files.binary) }),
+        ]
+        for (note, change) in changes {
+            for update in [bridge, other] {
+                try installed()
+                meanwhile = [change]
+                XCTAssertThrowsError(try agent.install(update), note) {
+                    XCTAssertEqual($0 as? Problem, Problem("\(changed)" + stopped), note)
+                }
+                XCTAssertEqual(operations, ["print", "print", "bootout", "print"], note)
+                XCTAssertFalse(loaded, note)
+                XCTAssertEqual(try files.configuration(), note == "definition" ? other : bridge, note)
+                let kept = note == "longer" ? Data("another version".utf8) : note == "removed" ? nil : program
+                XCTAssertEqual(try files.backupBinary(), kept, note)
+            }
+        }
+        // Files that are gone by then are not the agent that was found
+        // either. Nothing is installed in their place.
+        try installed()
+        meanwhile = [
+            {
+                try fm.removeItem(at: self.files.plist)
+                try fm.removeItem(at: self.files.binary)
+            }
+        ]
+        XCTAssertThrowsError(try agent.repair()) {
+            XCTAssertEqual($0 as? Problem, Problem("\(changed)" + stopped))
+        }
+        XCTAssertFalse(loaded)
+        XCTAssertNil(try files.configuration())
+        XCTAssertFalse(fm.fileExists(atPath: files.binary.path))
+
+        // An installation that ends before it replaced a file starts the
+        // previous agent again, but not from files that changed since.
+        try installed()
+        let stop = Cancellation()
+        meanwhile = [
+            {
+                try exchange(self.files.plist, for: self.files.encoded(other))
+                stop.cancel()
+            }
+        ]
+        XCTAssertThrowsError(try agent.repair(cancel: stop)) {
+            XCTAssertTrue("\($0)".hasPrefix("Install failed (Interrupted before the AirScan agent"), "\($0)")
+            XCTAssertTrue("\($0)".hasSuffix("Could not restore the previous agent (\(changed))."), "\($0)")
+        }
+        XCTAssertFalse(operations.contains("bootstrap"))
+        XCTAssertFalse(loaded)
+        XCTAssertEqual(try files.configuration(), other)
+        // With its files as they were found, it is started again.
+        try installed()
+        let again = Cancellation()
+        meanwhile = [{ again.cancel() }]
+        XCTAssertThrowsError(try agent.repair(cancel: again)) {
+            XCTAssertEqual($0 as? Problem, Problem("Interrupted before the AirScan agent was replaced."))
+        }
+        XCTAssertEqual(operations.last, "bootstrap")
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(try files.configuration(), bridge)
+        XCTAssertEqual(try files.backupBinary(), program)
+
+        // The same definition in another file is the same agent, and so is
+        // a program that only got other rights. That agent is replaced.
+        try installed()
+        meanwhile = [
+            {
+                try exchange(self.files.plist, for: self.files.encoded(self.bridge))
+                try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: self.files.binary.path)
+            }
+        ]
+        XCTAssertNoThrow(try agent.install(other))
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(try files.configuration(), other)
+        XCTAssertEqual(try files.backupBinary(), Data("other version".utf8))
+
+        // A new agent that does not get ready is stopped again, and the
+        // previous files are put back in the place of the new ones. Files
+        // that something else put there while the new agent stopped are
+        // not the ones that this installation wrote. A first installation
+        // would remove them, and an update would write the previous files
+        // over them. They stay, and the previous agent is not started.
+        let late: [(String, () throws -> Void, Data?, Data?)] = [
+            (
+                "definition", { try exchange(self.files.plist, for: foreign) }, foreign,
+                Data("other version".utf8)
+            ),
+            (
+                "program", { try exchange(self.files.binary, for: Data("other version".utf8)) }, nil,
+                Data("other version".utf8)
+            ),
+            (
+                "rewritten", { try Data("yet another".utf8).write(to: self.files.binary) }, nil,
+                Data("yet another".utf8)
+            ),
+            ("removed", { try fm.removeItem(at: self.files.binary) }, nil, nil),
+        ]
+        for (note, change, definition, binary) in late {
+            for first in [true, false] {
+                let note = "\(note) \(first)"
+                try installed(running: !first)
+                if first {
+                    try fm.removeItem(at: files.plist)
+                    try fm.removeItem(at: files.binary)
+                }
+                ready = false
+                // The previous agent stops first, where there is one.
+                meanwhile = first ? [change] : [{}, change]
+                XCTAssertThrowsError(try agent.install(other), note) {
+                    XCTAssertEqual(
+                        $0 as? Problem,
+                        Problem(
+                            "Install failed (timeout). Could not restore the previous agent (\(changed))."),
+                        note)
+                }
+                XCTAssertTrue(meanwhile.isEmpty, note)
+                XCTAssertEqual(operations.last, "print", note)
+                XCTAssertEqual(operations.filter { $0 == "bootstrap" }.count, 1, note)
+                XCTAssertFalse(loaded, note)
+                let plist = try Data(contentsOf: files.plist)
+                XCTAssertEqual(plist, try definition ?? files.encoded(other), note)
+                XCTAssertEqual(try? Data(contentsOf: files.binary), binary, note)
+            }
+        }
+        // Files that are as the installation wrote them are taken back.
+        try installed()
+        ready = false
+        meanwhile = [{}, {}]
+        XCTAssertThrowsError(try agent.install(other)) { XCTAssertEqual($0 as? Problem, Problem("timeout")) }
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(try files.configuration(), bridge)
+        XCTAssertEqual(try files.backupBinary(), program)
+        try installed(running: false)
+        try fm.removeItem(at: files.plist)
+        try fm.removeItem(at: files.binary)
+        ready = false
+        XCTAssertThrowsError(try agent.install(other)) { XCTAssertEqual($0 as? Problem, Problem("timeout")) }
+        XCTAssertFalse(loaded)
+        XCTAssertNil(try files.configuration())
+        XCTAssertFalse(fm.fileExists(atPath: files.binary.path))
+    }
+
+    func testAgentThatLaunchdHoldsWithoutItsFilesIsNotReportedAbsent() throws {
+        // Removing the files of an agent does not stop it. launchd keeps
+        // the agent that it has loaded, which goes on answering for the
+        // scanner. Files that are gone therefore do not tell that the
+        // service is absent. Nothing tells what launchd holds under the
+        // name either, so it is not stopped, and the command says so.
+        let agent = agent()
+        let stray = Problem(
+            "The files of the AirScan agent are gone, but launchd still holds a service named "
+                + "local.g3010.airscan. It was left running, because nothing tells what it is. "
+                + "To stop it, run: launchctl bootout gui/\(geteuid())/local.g3010.airscan")
+        XCTAssertEqual(agent.stray, stray)
+        try agent.install(bridge)
+        try FileManager.default.removeItem(at: files.plist)
+        try FileManager.default.removeItem(at: files.binary)
+        XCTAssertNil(try files.configuration())
+        for command in ["uninstall", "status"] {
+            operations = []
+            XCTAssertThrowsError(try Bridge.command([command], agent: agent), command) {
+                XCTAssertEqual($0 as? Problem, stray, command)
+            }
+            XCTAssertEqual(operations, ["print"], command)
+            XCTAssertTrue(loaded, command)
+        }
+        XCTAssertThrowsError(try agent.uninstall()) { XCTAssertEqual($0 as? Problem, stray) }
+        // A state that cannot be read does not tell that no agent runs.
+        queryStatus = .some(5)
+        XCTAssertThrowsError(try agent.uninstall()) { XCTAssertTrue("\($0)".contains("state"), "\($0)") }
+        queryStatus = nil
+        // Once launchd holds none, the service is absent.
+        loaded = false
+        operations = []
+        XCTAssertNoThrow(try Bridge.command(["uninstall"], agent: agent))
+        XCTAssertNoThrow(try Bridge.command(["status"], agent: agent))
+        XCTAssertEqual(operations, ["print", "print"])
+    }
+
     func testInterruptDuringStopOrRemovalIsHeldUntilTheAgentIsGone() throws {
         var agent = agent()
         try agent.install(bridge)

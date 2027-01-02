@@ -26,15 +26,21 @@ import Foundation
 /// ahead of the image data. Image I/O reads either of them wherever it
 /// stands before the first scan, and neither after it. Of two it reads the
 /// first. A reader that takes the other one goes by a density that nothing
-/// here has seen, so a file that holds one is not accepted.
+/// here has seen, so a file that holds one is not accepted. Image I/O does
+/// not report the density of every header that it takes. It reports none
+/// for a header that follows a segment of the same kind which is no header,
+/// and none for the header of a JPEG whose samples have twelve bits. A
+/// reader that looks for the header finds it there all the same. The
+/// density of the header is therefore read here, from the segment itself,
+/// and a header that ends before its density is not accepted.
 extension RasterFile {
     /// Three components are a luminance with two color differences, or red,
     /// green and blue. Image I/O takes four for the inks of a print, and
-    /// decodes no image of two.
-    static func jpeg(_ file: UnsafeRawBufferPointer) -> Samples? {
+    /// decodes no image of two. The density is the one of the JFIF header.
+    static func jpeg(_ file: UnsafeRawBufferPointer) -> (samples: Samples, density: [Double])? {
         var codes = JPEGCodes()
         guard case .image(_, _, let components, _, _) = codes.follow(file) else { return nil }
-        return components >= 3 ? .color : .gray
+        return (components >= 3 ? .color : .gray, codes.density)
     }
 }
 
@@ -59,9 +65,14 @@ struct JPEGCodes {
     /// The largest value in each table for the first coefficient, which is
     /// the most bits that such a coefficient has.
     private var largest = [Int](repeating: 0, count: 4)
+    /// The dots per inch across and down that the JFIF header of the JPEG
+    /// states that was followed last. None where it has no such header, or
+    /// one that states no density.
+    private(set) var density: [Double] = []
 
     /// Go through one JPEG, which has to end with the last byte of `file`.
     mutating func follow(_ file: UnsafeRawBufferPointer) -> JPEGContent? {
+        density = []
         let bytes = file.bindMemory(to: UInt8.self)
         guard let start = bytes.baseAddress, bytes.count >= 4, start[0] == 0xFF, start[1] == 0xD8 else {
             return nil
@@ -106,6 +117,12 @@ struct JPEGCodes {
                 guard let segment = data.segment() else { return nil }
                 if Self.statesDensity(marker, segment) {
                     guard !scanned, stated.insert(marker).inserted else { return nil }
+                    // The Exif data is left to Image I/O, which reports its
+                    // density wherever the segment stands.
+                    if marker == 0xE0 {
+                        guard let header = Self.density(ofHeader: segment) else { return nil }
+                        density = header
+                    }
                 }
             // Progressive, lossless and arithmetic frames, a height that
             // follows the scan, and markers that stand alone or in a scan.
@@ -130,6 +147,23 @@ struct JPEGCodes {
         case 0xE1: segment.starts(with: "Exif\0\0".utf8)
         default: false
         }
+    }
+
+    /// The dots per inch across and down that a JFIF header states, and nil
+    /// for a header that ends before the size of its thumbnail, which
+    /// follows them. The name of the header and the version of the format
+    /// come first, then a unit and the numbers across and down, of two
+    /// bytes each. The unit is 1 for dots per inch and 2 for dots per
+    /// centimeter. With 0 the two numbers are the shape of a pixel, like a
+    /// resolution without a unit, and a density has no zero. Such a header
+    /// states none, and neither does one with a unit that the format does
+    /// not have.
+    private static func density(ofHeader segment: UnsafeBufferPointer<UInt8>) -> [Double]? {
+        guard segment.count >= 14 else { return nil }
+        let inches: [UInt8: Double] = [1: 1, 2: 2.54]
+        guard let scale = inches[segment[7]] else { return [] }
+        let stated = [8, 10].map { Double(Int(segment[$0]) << 8 | Int(segment[$0 + 1])) * scale }
+        return stated.allSatisfy { $0 > 0 } ? stated : []
     }
 
     /// Each table of a segment starts with its class and number. The count

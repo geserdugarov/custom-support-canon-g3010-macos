@@ -469,6 +469,45 @@ final class WSScanTests: XCTestCase {
         }
     }
 
+    func testReferenceToTheImageIsAllThatItsScanDataHolds() throws {
+        // XOP puts the attachment in the place of the reference, as all
+        // that the element around it holds. Data that the response holds
+        // there as well, or another element, would be dropped for the
+        // attachment without a word.
+        let binary = Data([255, 216, 255, 217])
+        func page(_ data: String) throws -> Data {
+            let reply = try WSOperation.retrieve.response(Fixture.multipart(binary, data: data))
+            return try XCTUnwrap(reply.1).resolve(reply.0)
+        }
+        let include = "<x:Include xmlns:x=\"\(MTOM.xop)\" href=\"cid:page%40device\"/>"
+        // Spaces, tabs and line breaks lay a document out, also where a
+        // reference stands for them, and a comment is no content.
+        for layout in ["", " ", "\n  ", "\t", "\r\n", "&#32;&#9;&#10;&#13;", "<!-- the page -->"] {
+            XCTAssertEqual(try page("<ScanData>\(layout)\(include)\(layout)</ScanData>"), binary, layout)
+        }
+        // Data in the response itself, before or after the reference or
+        // marked as it stands, and text that is no such layout.
+        let mixed = Problem("WS-Scan returned other content beside the reference to its image.")
+        for text in [
+            "/9j/2Q==", " /9j/2Q== ", "<![CDATA[/9j/2Q==]]>", "<![CDATA[ ]]>x", "&#160;", "\u{2003}", "0",
+        ] {
+            for data in ["\(text)\(include)", "\(include)\(text)", "\n\(include)\n\(text)\n"] {
+                XCTAssertThrowsError(try page("<ScanData>\(data)</ScanData>"), data) {
+                    XCTAssertEqual($0 as? Problem, mixed, data)
+                }
+            }
+        }
+        // Another element beside the reference, of this response or not.
+        let others = ["<Other/>", "<o:Data xmlns:o=\"urn:other\">/9j/2Q==</o:Data>", "<ScanData/>"]
+        for other in others {
+            for data in ["\(other)\(include)", "\(include)\(other)"] {
+                XCTAssertThrowsError(try page("<ScanData>\(data)</ScanData>"), data) {
+                    XCTAssertEqual($0 as? Problem, mixed, data)
+                }
+            }
+        }
+    }
+
     func testFaultsAndUnexpectedReplies() throws {
         for status in [200, 500] {
             XCTAssertThrowsError(try WSOperation.create.response(Fixture.soap(Fixture.busy, status: status)))

@@ -46,12 +46,15 @@ enum ESCL {
         // that are given are read whole. A value that only ends with a
         // name, or that holds none between its colons, is not taken for
         // that name or for no units. The rectangle would then be another
-        // part of the bed at 150 and at 600 dpi.
+        // part of the bed at 150 and at 600 dpi. A prefix is a name of XML:
+        // it starts with a letter or an underscore, and goes on with
+        // letters, digits, hyphens, underscores and periods. What starts
+        // with a digit, a hyphen or a period is no prefix.
         var scale = dpi
         if let stated = try area.field("ContentRegionUnits") {
             let parts = stated.split(separator: ":", omittingEmptySubsequences: false)
             let prefixed =
-                parts.count == 2 && !parts[0].isEmpty
+                parts.count == 2 && parts[0].first.map { $0.isASCII && ($0.isLetter || $0 == "_") } == true
                 && parts[0].allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }
             guard parts.count == 1 || prefixed else { throw invalid }
             switch parts[parts.count - 1] {

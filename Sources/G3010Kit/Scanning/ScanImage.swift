@@ -45,7 +45,7 @@ struct ScanImage {
             let kind = [UTType.jpeg, .tiff, .png].first(where: { $0.identifier == sourceType }),
             // Image I/O can report a complete image even when the file was
             // cut off before its end, and decode the rest as black.
-            let held = RasterFile.samples(of: bytes, as: kind),
+            let held = RasterFile.contents(of: bytes, as: kind),
             CGImageSourceGetCount(source) == 1, CGImageSourceGetStatus(source) == .statusComplete,
             let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
             // No pixel is turned here, so the stored rows have to be upright.
@@ -71,7 +71,7 @@ struct ScanImage {
         // file has to hold them, and not the decoded image alone. Image I/O
         // decodes a gray JPEG of twelve bits as red, green and blue.
         let space = image.colorSpace
-        let colored = held != .gray && (space?.baseColorSpace ?? space)?.model == .rgb
+        let colored = held.samples != .gray && (space?.baseColorSpace ?? space)?.model == .rgb
         guard settings.color == .gray || colored else {
             throw Problem("The scanner returned an image without color for a color scan.")
         }
@@ -85,6 +85,11 @@ struct ScanImage {
         // with or without a unit. A reader that goes by the header or the
         // chunk takes the page for as large as that one says, so each
         // density that is stated there counts beside the reported one.
+        // Image I/O does not report every header either: none that follows
+        // a segment of its kind which is no header, and none of a JPEG with
+        // samples of twelve bits. The density of the header is therefore
+        // read from the file itself, and counts beside whatever Image I/O
+        // makes of it.
         // Where the unit of a resolution is the centimeter, the value 3,
         // Image I/O reports whole dots per inch: 300 for 118 dots per
         // centimeter, which are 299.72, and 303 for 119.4, which are 303.28
@@ -107,10 +112,11 @@ struct ScanImage {
                 return (properties[rounded] as? NSNumber)?.doubleValue
             }
         let stated =
-            reported + Self.density(ofHeader: properties[kCGImagePropertyJFIFDictionary] as? [CFString: Any])
+            reported + held.density
+            + Self.density(ofHeader: properties[kCGImagePropertyJFIFDictionary] as? [CFString: Any])
             + Self.density(ofChunk: properties[kCGImagePropertyPNGDictionary] as? [CFString: Any])
         let page = try samples(
-            of: selection(in: image, density: stated), reordered: held == .differences)
+            of: selection(in: image, density: stated), reordered: held.samples == .differences)
         let dpi = settings.dpi
         if settings.format == .pdf { return try pdf(page) }
         // Avoid a second lossy pass when a complete JPEG already carries
@@ -356,6 +362,10 @@ struct ScanOutput {
     /// What brings the page to the disk once it is in the staging file. A
     /// test gives what something else does to that file meanwhile.
     var flush: (FileHandle) throws -> Void = { try $0.synchronize() }
+    /// What follows once the staging file was read again, before anything
+    /// else is asked of it. A test gives what something else does to the
+    /// file during that read.
+    var reread: () -> Void = {}
 
     /// Reserve a private staging file alongside the destination before any
     /// movement of the scanner. Publish only complete data, without replacing
@@ -384,7 +394,25 @@ struct ScanOutput {
     /// file is made with one name and for its owner, and a file that got a
     /// second name or other rights since then would let the page be read
     /// under that name, or by others. Such a file takes no page, and one
-    /// that took it is not saved. Each of these looks tells what the file
+    /// that took it is not saved. Rights to a file also come from its
+    /// access control list, which its mode does not show. A folder can hand
+    /// the entries of its own list down to every file that is made in it,
+    /// and an entry that lets others read gives them the page behind a mode
+    /// for its owner alone. The staging file is therefore made with a list
+    /// that takes no entry of the folder's. A file that has an entry all the
+    /// same, or that gets one later, is not its owner's alone. Reading a
+    /// large page again takes its time as well. During that read the name
+    /// of the file can get to another file, the file can get a second name
+    /// or other rights, and something can write over a part of the page
+    /// that was read already, which leaves the file as long as it was. The
+    /// file is therefore looked at once more after the read. It is saved
+    /// only where it still has its name and no other, with the rights that
+    /// it was made with, and where nothing wrote to it since the read
+    /// began. Its length and the time of its last write tell that, and so
+    /// does the count that the system keeps of the changes to its data,
+    /// where it keeps one. A save that fails empties the file under the
+    /// same condition. An interrupt during that read keeps the page back
+    /// like one that came before it. Each of these looks tells what the file
     /// is at that moment. What holds it open can write to it after the last
     /// one, as it can after the save.
     func write(cancel: Cancellation = Cancellation(), _ scan: () throws -> Data) throws {
@@ -408,7 +436,15 @@ struct ScanOutput {
         let (directory, partial) =
             opened >= 0 ? (opened, name) : (AT_FDCWD, folder.appendingPathComponent(name).path)
         // The file is read again before it is saved or emptied.
-        let fd = openat(directory, partial, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let flags = O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC
+        // A file that is made the plain way takes the entries that the
+        // access control list of its folder hands down, and is within
+        // reach of whoever they name from then on. The system makes a file
+        // without them only by its path. A volume that keeps no such lists
+        // refuses that, and the file is then made through the folder. One
+        // that took an entry there all the same gets no page.
+        var fd = Self.unlisted(folder.appendingPathComponent(name).path, flags)
+        if fd < 0 { fd = openat(directory, partial, flags, 0o600) }
         guard fd >= 0 else { throw Problem("Cannot create a file in \(folder.path).") }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
@@ -420,6 +456,9 @@ struct ScanOutput {
         }
         // The file as it was made: its kind, its rights and its owner.
         let made = held()
+        // Whether the system counts the changes to the data of the file,
+        // which it does for a new file where it does at all.
+        let counted = (Self.changes(of: fd) ?? 0) != 0
         /// Whether the name of the staging file still leads to the file
         /// that was opened under it.
         func staged() -> Bool {
@@ -430,16 +469,35 @@ struct ScanOutput {
             return entry.st_dev == file.st_dev && entry.st_ino == file.st_ino
         }
         /// Whether the staging file is still its owner's alone: under one
-        /// name, and with the rights and the owner that it was made with.
+        /// name, with the rights and the owner that it was made with, and
+        /// without an entry in its access control list.
         func secluded() -> Bool {
             guard let made, let file = held() else { return false }
             return file.st_nlink == 1 && file.st_mode == made.st_mode && file.st_uid == made.st_uid
+                && Self.entries(of: fd) == 0
+        }
+        /// What tells that the data of the staging file is the same at two
+        /// looks: its length, the time of the last write to it and the
+        /// system's count of the changes to its data, or 0 where the
+        /// system keeps none. A write through a mapping of the file leaves
+        /// the time as it was, and the system gives no count for as long
+        /// as something holds such a mapping. Nothing then tells what the
+        /// file held a moment ago, and neither does a file whose length is
+        /// not known.
+        func state() -> [Int64]? {
+            guard let file = held() else { return nil }
+            let count = Self.changes(of: fd) ?? 0
+            if counted, count == 0 { return nil }
+            return [
+                file.st_size, Int64(file.st_mtimespec.tv_sec), Int64(file.st_mtimespec.tv_nsec),
+                Int64(count),
+            ]
         }
         /// Whether the staging file holds the start of `page` and nothing
         /// else: all of the page where it is `whole`, and otherwise as much
         /// of it as was written, which can be none.
         func holds(_ page: Data, whole: Bool) -> Bool {
-            guard let length = held().map({ Int($0.st_size) }),
+            guard let before = state(), let length = Int(exactly: before[0]),
                 whole ? length == page.count : length <= page.count
             else { return false }
             var buffer = [UInt8](repeating: 0, count: min(length, 1 << 20))
@@ -454,8 +512,11 @@ struct ScanOutput {
                 guard same else { return false }
                 offset += count
             }
-            // What was added while the file was read is not the page either.
-            return held().map { Int($0.st_size) } == length
+            reread()
+            // What was added while the file was read is not the page
+            // either, and neither is what was written meanwhile over a
+            // part of it that had been read by then.
+            return state() == before
         }
         let moved = Problem("Could not save \(url.path). Its staging file was moved or replaced.")
         let shared = Problem("Could not save \(url.path). Its staging file got another name or other rights.")
@@ -463,6 +524,14 @@ struct ScanOutput {
         // The page, once this save has begun to write it to the staging file.
         var page: Data?
         do {
+            // The path that the file was made by can lead to another folder
+            // than the one that was opened, which got its name in between.
+            // A file that is not in the open folder, or that is not its
+            // owner's alone from the start, takes no page. The scanner does
+            // not move for it.
+            guard staged(), secluded() else {
+                throw Problem("Cannot create a file in \(folder.path) that is its owner's alone.")
+            }
             let bytes = try scan()
             guard !bytes.isEmpty else { throw Problem("Empty scan.") }
             // The scanner took its time. The page goes to the staging file
@@ -480,11 +549,16 @@ struct ScanOutput {
             try cancel.check()
             // The page went to the file that was opened. Another file that
             // has its name by now would be saved in place of it. The write
-            // took its time as well. The file that is saved is still its
-            // owner's alone, and holds the page and nothing else.
+            // took its time as well, and so does reading the page again.
+            // The file is looked at after that read: it is still the one
+            // under its name and its owner's alone, and it held the page
+            // and nothing else for as long as it was read.
+            let kept = holds(bytes, whole: true)
             guard staged() else { throw moved }
             guard secluded() else { throw shared }
-            guard holds(bytes, whole: true) else { throw foreign }
+            guard kept else { throw foreign }
+            // An interrupt during that read keeps the file back as well.
+            try cancel.check()
             guard renameatx_np(directory, partial, AT_FDCWD, url.path, UInt32(RENAME_EXCL)) == 0 else {
                 throw Problem("Could not save \(url.path) (\(String(cString: strerror(errno)))).")
             }
@@ -531,5 +605,59 @@ struct ScanOutput {
             let place = known ?? folder.appendingPathComponent(name).path
             throw Problem("\(error) \(kept) stays at \(place) (\(reason)).")
         }
+    }
+
+    /// Make a file for its owner alone at a path and open it, with an
+    /// access control list of its own that has no entry and takes none
+    /// from the list of its folder. The result is -1 where the system
+    /// makes no such file, as on a volume that keeps no such lists.
+    private static func unlisted(_ path: String, _ flags: Int32) -> Int32 {
+        guard let security = filesec_init() else { return -1 }
+        defer { filesec_free(security) }
+        guard var list = acl_init(0) else { return -1 }
+        defer { acl_free(UnsafeMutableRawPointer(list)) }
+        var marks: acl_flagset_t?
+        var mode: mode_t = 0o600
+        guard acl_get_flagset_np(UnsafeMutableRawPointer(list), &marks) == 0,
+            acl_add_flag_np(marks, ACL_FLAG_NO_INHERIT) == 0,
+            filesec_set_property(security, FILESEC_MODE, &mode) == 0,
+            filesec_set_property(security, FILESEC_ACL, &list) == 0
+        else { return -1 }
+        return openx_np(path, flags, security)
+    }
+
+    /// How many entries the access control list of an open file has: none
+    /// for a file without a list, also on a volume that keeps none. Nil
+    /// where the system does not tell.
+    private static func entries(of fd: Int32) -> Int? {
+        guard let list = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else {
+            return [ENOENT, ENOTSUP, EOPNOTSUPP].contains(errno) ? 0 : nil
+        }
+        defer { acl_free(UnsafeMutableRawPointer(list)) }
+        var (count, entry): (Int, acl_entry_t?) = (0, nil)
+        while acl_get_entry(list, (count == 0 ? ACL_FIRST_ENTRY : ACL_NEXT_ENTRY).rawValue, &entry) == 0 {
+            count += 1
+        }
+        return count
+    }
+
+    /// The count that the system keeps of the changes to the data of an
+    /// open file, which differs between two looks whenever the data was
+    /// written to in between. It is 0 while something holds the file
+    /// mapped to write to it, when the data can change without a count.
+    /// Nil where the system keeps no count, which not every kind of volume
+    /// has.
+    private static func changes(of fd: Int32) -> UInt32? {
+        var asked = attrlist()
+        asked.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        asked.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS) | attrgroup_t(ATTR_CMN_GEN_COUNT)
+        // The length of the answer, the five groups of attributes that it
+        // holds, of which the first has the count, and the count.
+        var answer = [UInt32](repeating: 0, count: 7)
+        let size = answer.count * MemoryLayout<UInt32>.size
+        guard fgetattrlist(fd, &asked, &answer, size, UInt32(FSOPT_ATTR_CMN_EXTENDED)) == 0,
+            answer[1] & UInt32(ATTR_CMN_GEN_COUNT) != 0
+        else { return nil }
+        return answer[6]
     }
 }

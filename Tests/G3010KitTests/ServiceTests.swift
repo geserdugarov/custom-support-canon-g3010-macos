@@ -81,11 +81,18 @@ final class ServiceTests: XCTestCase {
         let pixels = ScanRegion(width: 1200, height: 1800, unitsPerInch: 600)
         let units = ScanRegion(width: 1200, height: 1800)
         XCTAssertEqual(try region(nil), pixels)
-        for stated in ["Pixels", "escl:Pixels", "scan:Pixels", " escl:Pixels\n", "e-s_c.l2:Pixels"] {
+        // A prefix starts with a letter or an underscore, and goes on with
+        // letters, digits, hyphens, underscores and periods.
+        for stated in [
+            "Pixels", "escl:Pixels", "scan:Pixels", " escl:Pixels\n", "e-s_c.l2:Pixels", "_:Pixels",
+            "_1:Pixels",
+            "E:Pixels", "a.:Pixels", "a-:Pixels",
+        ] {
             XCTAssertEqual(try region(stated), pixels, stated)
         }
         for stated in [
             "ThreeHundredthsOfInches", "escl:ThreeHundredthsOfInches", "pwg:ThreeHundredthsOfInches",
+            "_x-1.2:ThreeHundredthsOfInches",
         ] {
             XCTAssertEqual(try region(stated), units, stated)
         }
@@ -96,6 +103,9 @@ final class ServiceTests: XCTestCase {
             "a:b:ThreeHundredthsOfInches", ":ThreeHundredthsOfInches", "ThreeHundredthsOfInches:",
             "es cl:Pixels", "escl: Pixels", "escl:Pixels escl:Pixels", "é:Pixels", "escl:pixels", "Inches",
             "escl:Other",
+            // What starts with a digit, a hyphen or a period is no prefix.
+            "123:Pixels", ".:Pixels", "-:ThreeHundredthsOfInches", "1a:Pixels", "-a:Pixels", ".a:Pixels",
+            "2escl:ThreeHundredthsOfInches", "-_:Pixels", "..:Pixels",
         ]
         for stated in malformed {
             XCTAssertThrowsError(try region(stated), "\"\(stated)\"") {
@@ -225,6 +235,10 @@ final class ServiceTests: XCTestCase {
             "<pwg:ScanRegions><pwg:ScanRegion/><pwg:ScanRegion/></pwg:ScanRegions>",
             "<pwg:ScanRegion><pwg:Width>1</pwg:Width><pwg:Height>9223372036854775807</pwg:Height></pwg:ScanRegion>",
             "<pwg:ScanRegion><pwg:Width>2000</pwg:Width><pwg:Height>4000</pwg:Height></pwg:ScanRegion>",
+            "<pwg:ScanRegion><pwg:ContentRegionUnits>123:Pixels</pwg:ContentRegionUnits>"
+                + "<pwg:Width>600</pwg:Width><pwg:Height>300</pwg:Height></pwg:ScanRegion>",
+            "<pwg:ScanRegion><pwg:ContentRegionUnits>-:ThreeHundredthsOfInches</pwg:ContentRegionUnits>"
+                + "<pwg:Width>600</pwg:Width><pwg:Height>300</pwg:Height></pwg:ScanRegion>",
         ] {
             let request = BridgeRequest(
                 method: "POST", path: "/eSCL/ScanJobs", body: ScanFixtures.ticket(fields))

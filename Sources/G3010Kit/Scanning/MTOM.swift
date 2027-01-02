@@ -140,11 +140,19 @@ struct MTOM {
     /// the attachment there is the `Include` of XOP. An element of either
     /// name from another vocabulary means something else, and refers to
     /// no image. A URI names its scheme in either case. The identifier
-    /// after it is spelled as the part spells it.
+    /// after it is spelled as the part spells it. The reference stands for
+    /// all that the `ScanData` holds, which XOP puts back in its place. It
+    /// is therefore the only element there, and no text stands beside it
+    /// but the spaces, tabs and line breaks that lay a document out. Data
+    /// that the response holds in that place as well, or another element,
+    /// would be dropped for the attachment, and such a reply is no page.
     func resolve(_ response: Element) throws -> Data {
         guard let image, let contentID else { throw Problem("Missing WS-Scan image attachment.") }
         let data = try response.required("ScanData")
         let include = try data.required("Include")
+        guard data.children.count == 1,
+            data.content.unicodeScalars.allSatisfy(" \t\r\n".unicodeScalars.contains)
+        else { throw Problem("WS-Scan returned other content beside the reference to its image.") }
         guard data.namespace == WSOperation.scan, include.namespace == Self.xop,
             let href = include.attributes["href"], href.prefix(4).lowercased() == "cid:",
             String(href.dropFirst(4)).removingPercentEncoding == contentID

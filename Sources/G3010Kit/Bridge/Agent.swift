@@ -35,6 +35,17 @@ struct Agent {
     /// for fewer of them, and not for a longer wait.
     static let stopQueries = 5 * (AgentFiles.exitTimeout + 5)
 
+    /// What a command says of a service that launchd holds under the
+    /// agent's name although the files of the agent are gone. Nothing tells
+    /// what it runs, so it is not this tool's to stop, and it still answers
+    /// for the scanner if it is a bridge.
+    var stray: Problem {
+        Problem(
+            "The files of the AirScan agent are gone, but launchd still holds a service named "
+                + "\(AgentFiles.label). It was left running, because nothing tells what it is. "
+                + "To stop it, run: launchctl bootout \(target)")
+    }
+
     /// Any other failure of the query says nothing about the agent, which
     /// may be running. Nothing is changed on the strength of it.
     func loaded() throws -> Bool {
@@ -274,8 +285,19 @@ struct Agent {
         }
     }
 
+    /// The lock keeps this tool's other commands out, and nothing else. The
+    /// previous agent can take half a minute to stop, and so can a new one
+    /// that did not get ready, and the files can change meanwhile. They are
+    /// therefore read again before anything is written over them. Once the
+    /// previous agent is gone, the files have to be the ones that were
+    /// found, as for a removal, and none where none were found. Before the
+    /// previous files are put back, each file that was replaced has to be
+    /// the one that this installation wrote. Files that something else put
+    /// there are neither written over nor removed, and the previous agent
+    /// is not started from them.
     private func replace(with bridge: Bridge, cancel: Cancellation) throws {
-        let previous = try files.configuration()
+        let installed = try files.installation()
+        let previous = installed?.bridge
         let backup = try files.backupBinary()
         let running = try loaded()
         guard !running || previous != nil else { throw Problem("LaunchAgent name already in use.") }
@@ -284,11 +306,30 @@ struct Agent {
         }
         let payload = try Data(contentsOf: executable)
         if cancel.cancelled { throw Problem("Interrupted. The AirScan agent was not changed.") }
-        // The files that the installation has replaced, once it has begun to.
-        var replaced: Set<AgentFiles.Part>?
+        let changed = Problem(
+            "The files of the AirScan agent changed during the installation. Leaving them untouched.")
+        // The files that the installation has replaced, once it has begun
+        // to, each with what tells it from a file that took its place.
+        var replaced: [AgentFiles.Part: [Int64]]?
         // What launchctl has said of the previous agent, once it was asked
         // to stop that one.
         var stop: Stop?
+        // Whether the files were no longer the ones that were found when
+        // the new ones were due.
+        var foreign = false
+        /// The files are the ones that were found. A definition that is
+        /// not known by now ends this like one that was there from the
+        /// start.
+        func intact() throws {
+            guard try files.installation() == installed else { throw changed }
+        }
+        /// Start the previous agent again. Where no file was replaced, its
+        /// definition is the one that was found, and no other is started
+        /// in its place.
+        func restart() throws {
+            if replaced == nil { try intact() }
+            try bootstrap()
+        }
         do {
             // The wait for the agent to be gone can end without an answer,
             // so this is taken back like the steps after it.
@@ -297,17 +338,25 @@ struct Agent {
             // A foreground bridge for the same printer can answer the UUID
             // probe. Check for a conflicting listener after bootout.
             try checkPort()
-            replaced = []
-            try files.install(bridge, executable: payload) { replaced?.insert($0) }
+            do { try intact() } catch {
+                foreign = true
+                throw running ? Problem("\(error) The agent that was running stays stopped.") : error
+            }
+            replaced = [:]
+            try files.install(bridge, executable: payload) { replaced?[$0] = $1 }
             try bootstrap()
             try waitUntilReady(bridge.uuid, cancel)
         } catch let original {
+            // Files that changed while the previous agent stopped stay as
+            // they are, and that agent stays stopped, as after a removal.
+            if foreign { throw original }
             // The interrupt that ended the installation does not end this.
             do {
                 if let replaced {
                     // The files stay under a new agent that may be loaded.
                     try unloadOrConfirmGone()
-                    try files.restore(previous, executable: backup, only: replaced)
+                    guard try files.holds(replaced) else { throw changed }
+                    try files.restore(previous, executable: backup, only: Set(replaced.keys))
                 }
                 // The previous agent is started where launchd holds none. One
                 // that launchd is stopping is loaded only until it has
@@ -322,11 +371,11 @@ struct Agent {
                 switch stop {
                 case .taken:
                     try awaitGone()
-                    try bootstrap()
+                    try restart()
                 case .unconfirmed:
-                    if try gone() { try bootstrap() }
+                    if try gone() { try restart() }
                 case nil:
-                    if running, try !loaded() { try bootstrap() }
+                    if running, try !loaded() { try restart() }
                 }
             } catch {
                 throw Problem(
@@ -385,10 +434,16 @@ struct Agent {
     /// definition or to the program, because the agent that was found is
     /// the one that was asked to go. The files are left as they are, and
     /// the agent stays stopped. Files that are gone by then leave nothing
-    /// to remove.
+    /// to remove. Files that were gone from the start do not tell that no
+    /// agent runs, because launchd keeps one that it has loaded. It is
+    /// asked, and an agent that it holds without its files is not reported
+    /// as absent.
     func uninstall() throws {
         try exclusive {
-            guard let installed = try files.installation() else { return }
+            guard let installed = try files.installation() else {
+                if try loaded() { throw stray }
+                return
+            }
             try unload()
             guard let found = try files.installation() else { return }
             guard found == installed else {
