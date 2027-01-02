@@ -867,6 +867,63 @@ final class AgentTests: XCTestCase {
         }
     }
 
+    func testFailedRemovalLeavesTheExecutableWithItsDefinition() throws {
+        let agent = agent()
+        try agent.install(bridge)
+        let fm = FileManager.default
+        let program = Data("first version".utf8)
+        /// Both files of the agent are there, as they were installed.
+        func assertInstalled(_ note: String, line: UInt = #line) throws {
+            XCTAssertEqual(try files.configuration(), bridge, note, line: line)
+            XCTAssertEqual(try files.backupBinary(), program, note, line: line)
+            let mode = try fm.attributesOfItem(atPath: files.binary.path)[.posixPermissions] as? Int
+            XCTAssertEqual(mode, 0o700, note, line: line)
+        }
+        // The executable is removed first. A folder that gives up no file
+        // keeps the executable, or the definition. That one starts its
+        // program at every login, so the executable is put back beside it.
+        for (folder, kept) in [(files.support, files.binary), (files.agents, files.plist)] {
+            try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+            defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+            for running in [true, false] {
+                loaded = running
+                XCTAssertThrowsError(try agent.uninstall(), folder.path) {
+                    XCTAssertEqual($0 as? Problem, Problem("Cannot remove \(kept.path)."))
+                }
+                XCTAssertFalse(loaded)
+                try assertInstalled(folder.path)
+            }
+            // The agent that stayed is one that starts.
+            try agent.start()
+            XCTAssertTrue(loaded)
+        }
+        // Nothing but the two files is in their folders.
+        for file in [files.binary, files.plist] {
+            let folder = file.deletingLastPathComponent().path
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: folder), [file.lastPathComponent])
+        }
+        try agent.uninstall()
+        XCTAssertFalse(loaded)
+        XCTAssertNil(try files.configuration())
+        XCTAssertFalse(fm.fileExists(atPath: files.binary.path))
+        XCTAssertFalse(fm.fileExists(atPath: files.support.path))
+
+        // A first installation that does not start is taken back by the
+        // removal of both files, and leaves no definition alone either.
+        var first = self.agent()
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: files.agents.path) }
+        first.waitUntilReady = { _, _ in
+            try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: self.files.agents.path)
+            throw Problem("timeout")
+        }
+        XCTAssertThrowsError(try first.install(bridge)) {
+            XCTAssertTrue("\($0)".contains("Install failed (timeout)"), "\($0)")
+            XCTAssertTrue("\($0)".contains("(Cannot remove \(files.plist.path).)"), "\($0)")
+        }
+        XCTAssertFalse(loaded)
+        try assertInstalled("first installation")
+    }
+
     func testInterruptDuringStopOrRemovalIsHeldUntilTheAgentIsGone() throws {
         var agent = agent()
         try agent.install(bridge)

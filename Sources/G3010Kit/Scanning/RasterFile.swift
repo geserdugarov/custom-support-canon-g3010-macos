@@ -170,11 +170,12 @@ enum RasterFile {
     /// of JPEG data is a JPEG of its own and is followed like one, through
     /// every block of its rows. Its samples have the eight bits that the
     /// directory gives them, and the sampling factors that go with what the
-    /// directory says they stand for. No ticket asks for another compression,
-    /// and nothing here tells how many rows such data holds, so none is
-    /// accepted. The directory says what the samples of a pixel stand for: 0
-    /// and 1 are gray, and the other values colors. Image I/O decodes no TIFF
-    /// that leaves that out.
+    /// directory says they stand for. A luminance with two color differences
+    /// is those three samples and no other. No ticket asks for another
+    /// compression, and nothing here tells how many rows such data holds, so
+    /// none is accepted. The directory says what the samples of a pixel stand
+    /// for: 0 and 1 are gray, and the other values colors. Image I/O decodes
+    /// no TIFF that leaves that out.
     private static func tiff(_ file: UnsafeRawBufferPointer) -> Samples? {
         guard file.count >= 8, file[0] == file[1], file[0] == 0x49 || file[0] == 0x4D else { return nil }
         let order = file[0] == 0x49 ? [3, 2, 1, 0] : [0, 1, 2, 3]
@@ -321,8 +322,15 @@ enum RasterFile {
             // One that is complete with fewer rows still leaves rows missing.
             // A plane for each sample is not read here. Image I/O decodes a
             // strip of deeper samples as black, also where the directory
-            // gives the depth that the strip has.
-            guard planes.count == 1, depths.allSatisfy({ $0 == 8 }) else { return nil }
+            // gives the depth that the strip has. A luminance with two
+            // color differences, the value 6, is three samples, as it is in
+            // rows that are not compressed. Image I/O reads a strip that
+            // holds a fourth one beside them as a page without any color,
+            // transparent all over, which it calls complete. It decodes no
+            // strip of fewer.
+            guard planes.count == 1, depths.allSatisfy({ $0 == 8 }), meaning != 6 || channels == 3 else {
+                return nil
+            }
             // The directory also says how the samples are laid out, which
             // the frame of each JPEG repeats as its sampling factors. Only a
             // luminance with two color differences, the value 6, has more

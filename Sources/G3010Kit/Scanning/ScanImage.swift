@@ -78,20 +78,31 @@ struct ScanImage {
         // The density that the raster states for itself, where it does. A
         // resolution can come without a unit, as a TIFF and the Exif data of
         // a JPEG allow. It is then the shape of a pixel, and no density.
-        // Image I/O reports its numbers as dots per inch all the same.
+        // Image I/O reports its numbers as dots per inch all the same. It
+        // reports them in place of the density in the JFIF header of a JPEG
+        // as well, which has a unit of its own. The raster then states the
+        // density of its header.
         let named = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
         let unitless = named?[kCGImagePropertyTIFFResolutionUnit] as? Int == 1
-        let stated = [kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight].compactMap {
-            unitless ? nil : (properties[$0] as? NSNumber)?.doubleValue
-        }
+        let stated =
+            unitless
+            ? Self.density(of: properties[kCGImagePropertyJFIFDictionary] as? [CFString: Any])
+            : [kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight].compactMap {
+                (properties[$0] as? NSNumber)?.doubleValue
+            }
         let page = try samples(
             of: selection(in: image, density: stated), reordered: held == .differences)
         let dpi = settings.dpi
         if settings.format == .pdf { return try pdf(page) }
         // Avoid a second lossy pass when a complete JPEG already carries
         // the requested pixel density. It is the page as it was decoded,
-        // neither cropped nor drawn again.
-        if settings.format == .jpeg, kind == .jpeg, page === image, stated == [Double(dpi), Double(dpi)] {
+        // neither cropped nor drawn again. Numbers without a unit would
+        // pass for another density with a reader that takes them for one,
+        // so a JPEG that holds any is encoded again, whatever its header
+        // states.
+        if settings.format == .jpeg, kind == .jpeg, page === image, !unitless,
+            stated == [Double(dpi), Double(dpi)]
+        {
             return bytes
         }
         let output = NSMutableData()
@@ -111,6 +122,22 @@ struct ScanImage {
         CGImageDestinationAddImage(destination, page, options as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { throw Problem("Image encoding failed.") }
         return output as Data
+    }
+
+    /// The dots per inch across and down that the JFIF header of a JPEG
+    /// states. Its unit is 1 for dots per inch and 2 for dots per
+    /// centimeter. With 0 the two numbers are the shape of a pixel, like a
+    /// resolution without a unit, and a density has no zero. Image I/O
+    /// reports no density for such a header either.
+    private static func density(of header: [CFString: Any]?) -> [Double] {
+        let inches: [Int: Double] = [1: 1, 2: 2.54]
+        guard let header, let unit = header[kCGImagePropertyJFIFDensityUnit] as? Int,
+            let scale = inches[unit]
+        else { return [] }
+        let stated = [kCGImagePropertyJFIFXDensity, kCGImagePropertyJFIFYDensity].compactMap {
+            (header[$0] as? NSNumber).map { $0.doubleValue * scale }
+        }
+        return stated.count == 2 && stated.allSatisfy { $0 > 0 } ? stated : []
     }
 
     /// Some devices return the whole input media, including the margins
@@ -295,6 +322,12 @@ struct ScanOutput {
     /// Reserve a private staging file alongside the destination before any
     /// movement of the scanner. Publish only complete data, without replacing
     /// an existing file, directory, or symlink even if it appeared mid-scan.
+    /// The folder can get another name or place while the scanner moves,
+    /// and takes the staging file along. Its old path then leads nowhere, or
+    /// to another folder. The staging file is therefore reached through the
+    /// folder itself, which stays open, wherever that is by then. The page
+    /// still goes only to the path that was asked for, and a save that fails
+    /// leaves nothing of it in the folder that moved.
     func write(cancel: Cancellation = Cancellation(), _ scan: () throws -> Data) throws {
         let folder = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(
@@ -304,9 +337,15 @@ struct ScanOutput {
         guard lstat(url.path, &existing) == -1, errno == ENOENT else {
             throw Problem("Choose a new output file. Cannot create \(url.path).")
         }
-        let partial = folder.appendingPathComponent(".g3010-\(UUID().uuidString).partial")
-        let fd = open(partial.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw Problem("Cannot create a file in \(folder.path).") }
+        let refused = Problem("Cannot create a file in \(folder.path).")
+        // Names are only looked up in the folder. That takes the right to
+        // search it and none to list it, like a path that leads through it.
+        let directory = open(folder.path, O_SEARCH | O_CLOEXEC)
+        guard directory >= 0 else { throw refused }
+        defer { close(directory) }
+        let partial = ".g3010-\(UUID().uuidString).partial"
+        let fd = openat(directory, partial, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw refused }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         do {
             let bytes = try scan()
@@ -316,12 +355,12 @@ struct ScanOutput {
             try handle.close()
             // An interrupt during a slow write must still keep the file back.
             try cancel.check()
-            guard renamex_np(partial.path, url.path, UInt32(RENAME_EXCL)) == 0 else {
+            guard renameatx_np(directory, partial, AT_FDCWD, url.path, UInt32(RENAME_EXCL)) == 0 else {
                 throw Problem("Could not save \(url.path). \(String(cString: strerror(errno)))")
             }
         } catch {
             try? handle.close()
-            unlink(partial.path)
+            unlinkat(directory, partial, 0)
             throw error
         }
     }
